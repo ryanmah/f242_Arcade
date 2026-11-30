@@ -259,6 +259,13 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
     # calling exit() from inside a signal frame.
     platform_compat.install_shutdown_handlers(lambda signum: request_exit())
 
+    # The start-up video.  A channel change pressed during it is carried
+    # into the main loop; an exit ends here.
+    intro_outcome = player.play_intro()
+    if intro_outcome is not None and intro_outcome.status == PlayerState.EXIT_COMMAND:
+        graceful_exit("exit command")
+        return 0
+
     if no_channels:
         outcome = _wait_for_first_channel(player, manager, logger)
         if outcome is not None:
@@ -273,6 +280,10 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
     # this is actually the main loop
     player_state = None
     skip_play = False
+    if (intro_outcome is not None and not no_channels
+            and intro_outcome.status == PlayerState.CHANNEL_CHANGE):
+        player_state = intro_outcome
+        skip_play = True
     stuck_timer = 0
 
     while True:

@@ -34,6 +34,8 @@ SPLIT=""
 [ "${2:-}" = "--split" ] && SPLIT="/DSplitForTransfer"
 
 export WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="
+# Wine 9.0 aborts at start-up ("free(): invalid pointer") when TMPDIR is set.
+unset TMPDIR
 WINE64=/usr/lib/wine/wine64
 PY=/opt/winbuild/python/python.exe
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

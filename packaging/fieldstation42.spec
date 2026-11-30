@@ -76,7 +76,7 @@ datas = [
 
 # Default media: sign-off, static, off-air pattern and reference art.  Bundled
 # so a fresh install has something to play immediately.
-for name in ("static.mp4", "standby.png", "brb.png", "off_air_pattern.mp4", "signoff.mp4"):
+for name in ("static.mp4", "standby.png", "brb.png", "off_air_pattern.mp4", "signoff.mp4", "intro.mp4"):
     candidate = ROOT / "docs" / name
     if candidate.exists():
         datas.append((str(candidate), "docs"))

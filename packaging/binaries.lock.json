@@ -25,8 +25,8 @@
   "platforms": {
     "windows-x64": {
       "mpv": {
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-09-22-c646756799/mpv-x86_64-20260922-git-c646756799.7z",
-        "sha256": "61a45e936896724405fa8f3ff250427e1c6c54ed0447fc48ff25e879f86e6fc5",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-11-29-6a98198312/mpv-x86_64-20261129-git-6a98198312.7z",
+        "sha256": "73f289042d499a9f4d8c4e58be452243024b5b3f10ec45c1606dcee6e254f4e3",
         "release": {"repo": "zhongfly/mpv-winbuild", "asset": "mpv-x86_64-[0-9]*-git-*.7z"},
         "archive": "7z",
         "extract": ["mpv.exe", "mpv.com"],

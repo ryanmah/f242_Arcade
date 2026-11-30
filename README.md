@@ -281,6 +281,8 @@ application settings; this fork adds a few:
 | `prewarm_media` | `true` | Read the head and tail of what each channel plays next so the first tune to it is as quick as the second |
 | `schedule_agent` | `{"amount_to_add": "week", "trigger_add_at": "day"}` | Keep every schedule at least a day ahead, building in the background; `null` to turn off (upstream's default) |
 | `volume_step` | `5` | Percent per volume up/down press |
+| `volume` | `100` | The volume FieldStation42 starts at; the menu's *Volume* row and the remote keep it up to date |
+| `intro_video` | `true` | The "TV MODE" intro played before the first channel at start-up (any channel button skips it); `false` turns it off, a path plays your own video instead |
 
 Upstream's documentation at [fieldstation42.com](https://fieldstation42.com)
 covers channel configuration, scheduling and the API, and applies here too.

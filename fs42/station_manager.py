@@ -178,6 +178,7 @@ class StationManager(object):
                     "menu_render",
                     "gamescope_gpu_api",
                     "volume",
+                    "intro_video",
                 ]
 
                 for key in to_check:
