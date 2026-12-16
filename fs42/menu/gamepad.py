@@ -233,6 +233,29 @@ def _joystick_name(fd, fallback) -> str:
         return fallback
 
 
+def _joystick_usb_ids(path):
+    """(vendor, product) from sysfs for a /dev/input/jsN path."""
+    try:
+        base = os.path.basename(path)
+        with open(f"/sys/class/input/{base}/device/id/vendor") as f:
+            vendor = f.read().strip().lower()
+        with open(f"/sys/class/input/{base}/device/id/product") as f:
+            product = f.read().strip().lower()
+        return vendor, product
+    except OSError:
+        return None, None
+
+
+def _is_steam_virtual(path) -> bool:
+    """Steam Input's virtual gamepad (Valve 28de:11ff).
+
+    Steam mirrors every real controller's input onto this device, so an app
+    that reads every js node counts each press twice unless the copy is
+    dropped.
+    """
+    return _joystick_usb_ids(path) == ("28de", "11ff")
+
+
 class _JoystickBackend:
     """Linux joystick API.  Controls are ``button_N`` and ``axis_N_neg/pos``.
 
@@ -286,6 +309,15 @@ class _JoystickBackend:
             self.names[path] = _joystick_name(fd, os.path.basename(path))
             self.pressed[path] = set()
             _l.info("Gamepad connected: %s (%s)", self.names[path], path)
+        if not self.only and self.fds:
+            # Drop Steam Input's virtual pads when real controllers exist, so
+            # Steam's mirrored presses aren't counted a second time.  Keep
+            # them only when a virtual pad is all there is (Steam Deck Game
+            # Mode can hide the raw controllers from the session).
+            virtual = [p for p in self.fds if _is_steam_virtual(p)]
+            if virtual and len(virtual) < len(self.fds):
+                for path in virtual:
+                    self._drop(path)
 
     def devices(self) -> list:
         return [self.names[p] for p in self.fds]
