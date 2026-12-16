@@ -10,18 +10,11 @@ from fs42.fluid_objects import FileRepoEntry
 from fs42 import timings
 
 try:
-    # try to import from version > 2.0
-    from moviepy import VideoFileClip
-except ImportError:
-    # fall back to import from version 1.0
-    from moviepy.editor import VideoFileClip  # type: ignore
-
-try:
     import mutagen
 except ImportError:
     mutagen = None
 
-from fs42.schedule_hint import MonthHint, QuarterHint, RangeHint, BumpHint, DayPartHint, DayofWeekHint
+from fs42 import schedule_hint
 from fs42.catalog_entry import CatalogEntry
 
 
@@ -128,15 +121,6 @@ class MediaProcessor:
                 # then do the processing
                 duration, error_hint = MediaProcessor._get_duration(fname)
 
-            # it might not support streams, so check with moviepy
-            if duration <= 0.0:
-                try:
-                    video_clip = VideoFileClip(fname)
-                    duration = video_clip.duration
-                    video_clip.close()
-                except Exception:
-                    pass
-            # see if both returned 0
             if duration <= 0.0:
                 if error_hint:
                     _l.warning(f"Skipping {fname}: {error_hint}")
@@ -299,19 +283,12 @@ class MediaProcessor:
     def _process_hints(path, tag, bumpdir=False):
         base = os.path.basename(path)
         hints = []
-        if MonthHint.test_pattern(base):
-            hints.append(MonthHint(base))
-        if QuarterHint.test_pattern(base):
-            hints.append(QuarterHint(base))
-        if RangeHint.test_pattern(base):
-            hints.append(RangeHint(base))
-        if DayPartHint.test_pattern(base):
-            hints.append(DayPartHint(base))
-        if DayofWeekHint.test_pattern(base):
-            hints.append(DayofWeekHint(base))
+        for klass in schedule_hint.FOLDER_HINT_KLASSES:
+            if klass.test_pattern(base):
+                hints.append(klass(base))
         if bumpdir:
-            if BumpHint.test_pattern(base):
-                hints.append(BumpHint(base))
+            if schedule_hint.BumpHint.test_pattern(base):
+                hints.append(schedule_hint.BumpHint(base))
 
         return hints
 
@@ -367,12 +344,12 @@ class MediaProcessor:
         for bump in bumps:
             found = False
             for hint in bump.hints:
-                if type(hint) is BumpHint:
-                    if hint.where == BumpHint.pre:
+                if type(hint) is schedule_hint.BumpHint:
+                    if hint.where == schedule_hint.BumpHint.pre:
                         bump.tag = pre_tag
                         pre.append(bump)
                         found = True
-                    elif hint.where == BumpHint.post:
+                    elif hint.where == schedule_hint.BumpHint.post:
                         bump.tag = post_tag
                         post.append(bump)
                         found = True
@@ -408,66 +385,6 @@ class MediaProcessor:
                     break_points[i]["chapter_end"] = content_duration
 
         return break_points
-
-    @staticmethod
-    def black_detect(fname, base_duration, black_min_duration=0.1, black_pixel_tresh=0.1, black_ratio_thresh=0.95):
-        def min_segment(break_points):
-            spx = sorted(break_points, key=lambda x: x["segment_duration"])
-            return spx[0]["segment_duration"]
-
-        def remove_min(break_points):
-            spx = sorted(break_points, key=lambda x: x["segment_duration"])
-            del spx[0]
-            return spx
-
-        _l = logging.getLogger("MEDIA")
-        _l.info(f"Detecting black frames in {fname}")
-
-        try:
-            black_midpoints = ffmpeg_tools.detect_black_frames(
-                fname,
-                min_duration=black_min_duration,
-                pixel_threshold=black_pixel_tresh,
-                ratio_threshold=black_ratio_thresh,
-            )
-            _l.info(f"Found {len(black_midpoints)} black segments in {fname}")
-
-            # Trim any near start and end times
-            trimmed_midpoints = []
-            for midpoint in black_midpoints:
-                if midpoint > timings.MIN_1 and midpoint < base_duration - timings.MIN_1:
-                    trimmed_midpoints.append(midpoint)
-
-            # Convert midpoints to segment format: each segment goes from previous break to current break
-            segments = []
-            prev_point = 0
-            for midpoint in trimmed_midpoints:
-                segments.append({
-                    "chapter_start": prev_point,
-                    "chapter_end": midpoint,
-                })
-                prev_point = midpoint
-
-            # Add final segment from last break to end of content
-            if trimmed_midpoints:
-                segments.append({
-                    "chapter_start": prev_point,
-                    "chapter_end": base_duration,
-                })
-
-            segmented = MediaProcessor.calc_black_segments(segments, base_duration)
-
-            while min_segment(segmented) < timings.MIN_1 and len(segmented) > 1:
-                segmented = remove_min(segmented)
-                segmented = MediaProcessor.calc_black_segments(segmented, base_duration)
-
-            return segmented
-
-        except Exception as e:
-            _l.error(f"FFmpeg hit an error detecting black frames in {fname}")
-            _l.exception(e)
-
-        return None
 
     @staticmethod
     def chapter_detect(fname, base_duration):

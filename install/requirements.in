@@ -10,7 +10,7 @@
 #     suppress the console window it pops on Windows.
 #   - Pillow, pydantic and psutil are imported directly by our code but used to
 #     arrive only as transitive dependencies; pin them explicitly.
-moviepy>=2.1.1
+#   - moviepy is gone upstream too (durations come from ffprobe).
 python-mpv-jsonipc
 rich
 textual

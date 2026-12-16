@@ -1,7 +1,22 @@
+import logging
 import random
 from fs42.schedule_hint import hint_klass_matcher
 
 class MarathonAgent:
+    _l = logging.getLogger("MARATHONAGENT")
+    TYPES = ("standard", "repeat")
+
+    @staticmethod
+    def marathon_type(slot: dict):
+        m_type = slot.get("marathon", {}).get("type", "standard")
+        if m_type not in MarathonAgent.TYPES:
+            MarathonAgent._l.warning(
+                f"Marathon type '{m_type}' is not one of {', '.join(MarathonAgent.TYPES)} "
+                "and will be treated as 'standard'"
+            )
+            return "standard"
+        return m_type
+
     @staticmethod
     def detect_marathon(slot: dict, when):
         if "marathon" in slot and "count" in slot["marathon"]:
@@ -19,6 +34,11 @@ class MarathonAgent:
                     if not hint_instance.hint(when):
                         # there was a hint, but the time doesn't fit
                         return False
+                else:
+                    MarathonAgent._l.warning(
+                        f"Marathon hint '{hint_str}' doesn't match any hint type "
+                        "and will be ignored - this marathon is unrestricted"
+                    )
 
             if random.random() < marathon["chance"]:
                 return True
@@ -28,9 +48,5 @@ class MarathonAgent:
 
     @staticmethod
     def fill_marathon(slot: dict):
-        buffer = []
-        count = slot["marathon"]["count"]
-        del slot["marathon"]
-        for _ in range(count - 1):
-            buffer.append(slot)
-        return buffer
+        follow_on = {key: value for key, value in slot.items() if key != "marathon"}
+        return [follow_on] * (slot["marathon"]["count"] - 1)

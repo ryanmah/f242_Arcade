@@ -5,18 +5,21 @@ import re
 
 import uvicorn
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
 from fs42 import ipc
 from fs42 import paths
 from fs42.fs42_server.overlay_static import OverlayStaticFiles
-from fs42.station_manager import StationManager
+from fs42.station_manager import StationManager, StationConfigError
 from .api import routers
+from . import auth
 
 _shutdown_queue = None
 player_command_queue = None
 
+# browsers must check for updated files on every load, or they keep running old UI code after an update
+REVALIDATE = {"Cache-Control": "no-cache"}
 
 @asynccontextmanager
 async def _lifespan(app):
@@ -43,17 +46,25 @@ async def _lifespan(app):
 
 # Create FastAPI app
 fapi = FastAPI(title="FieldStation42 API", lifespan=_lifespan)
+fapi.middleware("http")(auth.auth_middleware)
+
+
+@fapi.exception_handler(StationConfigError)
+async def _station_config_error_handler(request: Request, exc: StationConfigError):
+    # Configuration problems are the operator's to fix, not a server fault -
+    # report them instead of letting them take the request (or the process) down
+    logging.getLogger("FS42SERVER").error(f"Station configuration error: {exc}")
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 @fapi.get("/")
 async def root():
-    return FileResponse(str(paths.static_dir() / "index.html"))
+    return FileResponse(str(paths.static_dir() / "index.html"), headers=REVALIDATE)
 
 
 @fapi.get("/remote")
 async def remote():
-    return FileResponse(str(paths.static_dir() / "remote.html"))
-
+    return FileResponse(str(paths.static_dir() / "remote.html"), headers=REVALIDATE)
 
 @fapi.get('/favicon.ico', include_in_schema=False)
 async def favicon():
@@ -115,17 +126,63 @@ def stamp_assets(html: bytes, version: str) -> bytes:
     return _LOCAL_ASSET.sub(lambda m: m.group(1) + m.group(2) + tag + m.group(3), html)
 
 
+@fapi.get("/login", include_in_schema=False)
+async def login_page(request: Request, next: str = "/", api_key: str = None):
+    key = StationManager().api_key()
+    if key is None:
+        return RedirectResponse(auth.safe_next(next), status_code=302)
+    if api_key is not None:
+        if auth.login_blocked(request):
+            return JSONResponse(status_code=429, content={"detail": "too many failed attempts - try again later"})
+        if auth.key_matches(api_key, key):
+            auth.clear_login_failures(request)
+            response = RedirectResponse(auth.safe_next(next), status_code=302)
+            auth.set_session_cookie(response, key)
+            return response
+        auth.record_login_failure(request)
+    return FileResponse(str(paths.static_dir() / "login.html"), headers=REVALIDATE)
+
+@fapi.post("/login", include_in_schema=False)
+async def login(request: Request):
+    key = StationManager().api_key()
+    if key is None:
+        return {"status": "ok"}
+    if auth.login_blocked(request):
+        return JSONResponse(status_code=429, content={"detail": "too many failed attempts - try again later"})
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    candidate = body.get("api_key") if isinstance(body, dict) else None
+    if not isinstance(candidate, str) or not auth.key_matches(candidate, key):
+        auth.record_login_failure(request)
+        return JSONResponse(status_code=401, content={"detail": "invalid api key"})
+    auth.clear_login_failures(request)
+    response = JSONResponse(content={"status": "ok"})
+    auth.set_session_cookie(response, key)
+    return response
+
+@fapi.post("/logout", include_in_schema=False)
+async def logout():
+    response = JSONResponse(content={"status": "ok"})
+    response.delete_cookie(auth.SESSION_COOKIE, path="/")
+    return response
+
 # Include routers from the api package
 for router in routers:
     fapi.include_router(router)
 
 
-def _install_log_filter():
-    class PlayerStatusFilter(logging.Filter):
-        def filter(self, record):
-            return '/player/status' not in record.getMessage()
+class PlayerStatusFilter(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        return '/player/status' not in message and '/manage/status' not in message
 
-    logging.getLogger("uvicorn.access").addFilter(PlayerStatusFilter())
+
+def _install_log_filter():
+    access_log = logging.getLogger("uvicorn.access")
+    access_log.addFilter(PlayerStatusFilter())
+    access_log.addFilter(auth.ApiKeyLogFilter())
 
 
 def _mount_static():
@@ -154,6 +211,7 @@ def _mount_static():
 
 
 def _serve():
+    auth.log_security_status()
     conf = StationManager().server_conf
     # log_config=None: uvicorn's default config builds a colour formatter
     # that probes sys.stdout.isatty(), which the windowed Windows build does

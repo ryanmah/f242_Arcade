@@ -1,5 +1,20 @@
 // common.js
 
+// When API security is on, a 401 means this browser's session is missing or stale - send it to log in
+(function () {
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async function (...args) {
+        const response = await originalFetch(...args);
+        if (response.status === 401 && window.location.pathname !== '/login') {
+            // pages like guide_frame.html run in an iframe, so send the whole window
+            const page = window.top.location;
+            const next = page.pathname + page.search + page.hash;
+            page.href = '/login?next=' + encodeURIComponent(next);
+        }
+        return response;
+    };
+})();
+
 // Theme management
 function initTheme() {
     const savedTheme = localStorage.getItem('fs42-theme') || 'default';
@@ -59,7 +74,8 @@ async function createMainMenu() {
                 <li class="pure-menu-item"><a href="/static/guide.html" class="pure-menu-link">Guide</a></li>
                 <li class="pure-menu-item"><a href="/static/stations.html" class="pure-menu-link">Stations</a></li>
                 ${playerMenuItems}
-                <li class="pure-menu-item"><a href="/static/settings.html" class="pure-menu-link">Settings</a></li>
+                <li class="pure-menu-item"><a href="/static/manage.html" class="pure-menu-link">Manage</a></li>
+                <li class="pure-menu-item"><a href="/static/app_settings.html" class="pure-menu-link">Settings</a></li>
                 <li class="pure-menu-item"><a href="/static/about.html" class="pure-menu-link">About</a></li>
             </ul>
         </div>
@@ -113,6 +129,16 @@ async function fetchStationSummary() {
     try {
         const resp = await window.fs42Api.get('summary');
         return resp.summary_data || [];
+    } catch (e) {
+        return [];
+    }
+}
+
+
+async function fetchChannels() {
+    try {
+        const resp = await window.fs42Api.get('summary/channels');
+        return resp.channels || [];
     } catch (e) {
         return [];
     }
@@ -205,6 +231,22 @@ async function fetchSchedule(networkId, start, end, includeMeta) {
     }
 }
 
+
+async function fetchGuideSchedules(start, end, includeMeta) {
+    try {
+        let url = 'schedules/all';
+        const params = [];
+        if (start) params.push(`start=${encodeURIComponent(start)}`);
+        if (end) params.push(`end=${encodeURIComponent(end)}`);
+        if (includeMeta) params.push('include_meta=true');
+        if (params.length) url += `?${params.join('&')}`;
+        const resp = await window.fs42Api.get(url);
+        return resp.schedules || {};
+    } catch (e) {
+        return {};
+    }
+}
+
 // Render schedule table
 function renderScheduleTable(blocks) {
     if (!blocks.length) return '<p>No schedule blocks found.</p>';
@@ -250,10 +292,12 @@ window.fs42Common = {
     createLogDisplay,
     // API functions
     fetchStationSummary,
+    fetchChannels,
     fetchCatalog,
     renderSummaryTable,
     renderCatalogTable,
     fetchScheduleSummary,
     fetchSchedule,
+    fetchGuideSchedules,
     renderScheduleTable
 };

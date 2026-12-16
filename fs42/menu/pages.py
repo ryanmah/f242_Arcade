@@ -513,7 +513,26 @@ class HomePage(ListPage):
         self.say("CAPTIONS ON" if on else "CAPTIONS OFF", "good")
 
     def _open_web_portal(self):
-        """Open the web console in the default browser and get out of its way."""
+        """Open the web console in the TV window (or, failing that, a browser)."""
+        from fs42.menu import portal
+
+        if portal.mode() == "app" and portal.available():
+            self.say("Opening the web portal...", "good")
+            url = portal.portal_url(_web_port())
+            # Let this message reach the screen before QtWebEngine loads.
+            QTimer.singleShot(50, lambda: self._start_portal(url))
+            return
+        self._open_in_browser()
+
+    def _start_portal(self, url):
+        try:
+            self.window.open_portal(url)
+        except Exception as e:
+            _l.exception("Could not open the web portal: %s", e)
+            self.say(f"Web portal failed: {e}", "bad")
+
+    def _open_in_browser(self):
+        """The web console in the default browser; the menu gets out of its way."""
         url = f"http://localhost:{_web_port()}"
         opened = False
         try:

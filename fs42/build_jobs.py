@@ -5,13 +5,14 @@ over a per-request task dict.  The in-app menu needs the same work with a
 different progress sink, so the bodies live here and both callers hand in a
 ``log`` callable.
 
-Each function is synchronous and slow (moviepy and ffprobe per file); callers
+Each function is synchronous and slow (ffprobe per file); callers
 run them on a thread.  They return normally on success and raise on failure -
 the caller decides how to report it.
 """
 
 import logging
 
+from fs42.build_lock import station_build_lock
 from fs42.catalog import ShowCatalog
 from fs42.catalog_api import CatalogAPI
 from fs42.liquid_manager import LiquidManager
@@ -46,13 +47,16 @@ def rebuild_catalog(network_name="all", log=None):
     log(f"Starting catalog rebuild for {network_name}")
     for station in _stations_for(network_name):
         name = station["network_name"]
-        if station.get("_has_schedule"):
-            log(f"Deleting schedule for {name}")
-            LiquidManager().reset_schedule(station, False)
-        if station.get("_has_catalog"):
-            log(f"Rebuilding catalog for {name}")
-            CatalogAPI.delete_catalog(station)
-            ShowCatalog(station, rebuild_catalog=True)
+        # Hold the station's build lock so no schedule build (the player's
+        # schedule agent, another console) starts between delete and rebuild.
+        with station_build_lock(name):
+            if station.get("_has_schedule"):
+                log(f"Deleting schedule for {name}")
+                LiquidManager().reset_schedule(station)
+            if station.get("_has_catalog"):
+                log(f"Rebuilding catalog for {name}")
+                CatalogAPI.delete_catalog(station)
+                ShowCatalog(station, rebuild_catalog=True)
             try:
                 summary = CatalogAPI.get_summary(station)
                 log(f"Rebuilt {name}: {summary.get('entry_count', 0)} clips")
@@ -80,7 +84,7 @@ def reset_schedule(network_name="all", log=None):
     for station in _stations_for(network_name):
         if station.get("_has_schedule"):
             log(f"Resetting schedule for {station['network_name']}")
-            LiquidManager().reset_schedule(station, True)
+            LiquidManager().reset_schedule(station)
     log("Schedule reset complete.")
 
 

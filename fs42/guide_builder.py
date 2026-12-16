@@ -4,13 +4,25 @@ import json
 import datetime
 
 from fs42.station_manager import StationManager
-from fs42.liquid_manager import ScheduleNotFound
+from fs42.play_point_query import PlayPointQuery
 from fs42.liquid_blocks import LiquidBlock
 from fs42.title_parser import TitleParser
+from fs42.metadata_io import MetadataIO
 
 def normalize_video_title(title):
-    custom_patterns = StationManager().server_conf.get("title_patterns", [])
-    return TitleParser.parse_title(title, custom_patterns)
+    server_conf = StationManager().server_conf
+    return TitleParser.parse_title(
+        title,
+        server_conf.get("title_patterns", []),
+        uppercase_words=server_conf.get("title_uppercase_words", []),
+    )
+
+
+def metadata_title_for_block(programming_block):
+    content = programming_block.content
+    if content is None or isinstance(content, list):
+        return None
+    return MetadataIO.pick_title(MetadataIO.read(content.path))
 
 
 class PreviewBlock:
@@ -29,38 +41,38 @@ class PreviewBlock:
 
 class ScheduleQuery:
     @staticmethod
-    def query_slot(network_name, when, normalize):
-        """The programme blocks covering the 90 minutes from ``when``.
-
-        Reads just those blocks straight from the schedule database instead
-        of loading every station's whole schedule through LiquidManager,
-        which took seconds on a big setup every time the guide opened.
-        """
-        from fs42.liquid_io import LiquidIO
-
+    def query_slot(network_name, when, normalize, schedule=None):
+        schedule = schedule or PlayPointQuery()
         start_marker = when
-        end_target = start_marker + datetime.timedelta(hours=1, minutes=30)
-        fmt = "%Y-%m-%d %H:%M:%S"
-        found = LiquidIO().query_liquid_blocks(network_name, start_marker.strftime(fmt), end_target.strftime(fmt))
-        if not found:
-            raise ScheduleNotFound(f"No schedule for {network_name} at {when}")
-
-        blocks = []
         current_marker = start_marker
-        for programming_block in found:
-            if programming_block.end_time <= current_marker:
-                continue
-            started_earlier = programming_block.start_time < start_marker
-            if started_earlier:
+        next_marker = start_marker
+        end_target = start_marker + datetime.timedelta(hours=1, minutes=30)
+        blocks = []
+        keep_going = True
+
+        while keep_going:
+            programming_block: LiquidBlock = schedule.get_programming_block(network_name, current_marker)
+
+            total_duration = programming_block.playback_duration()
+            remaining_duration = datetime.timedelta(seconds=total_duration)
+            started_earlier = False
+            ends_later = False
+            if programming_block.start_time < start_marker:
                 remaining_duration = programming_block.end_time - start_marker
-            else:
-                remaining_duration = datetime.timedelta(seconds=programming_block.playback_duration())
+                started_earlier = True
 
             next_marker = current_marker + remaining_duration + datetime.timedelta(seconds=1)
-            ends_later = next_marker > end_target
+
+            if next_marker > end_target:
+                ends_later = True
 
             _display_title = programming_block.title
-            if normalize:
+            _meta_title = metadata_title_for_block(programming_block)
+
+            if _meta_title:
+                _display_title = _meta_title
+            elif normalize:
+                #normalize if explicitely told to
                 _display_title = normalize_video_title(programming_block.title)
 
             _block = PreviewBlock(_display_title)
@@ -68,20 +80,22 @@ class ScheduleQuery:
             _block.ends_later = ends_later
             _block.width = remaining_duration.total_seconds()
             blocks.append(_block)
-            if ends_later:
-                break
+            if next_marker > end_target:
+                keep_going = False
+
             current_marker = next_marker
 
         return blocks
 
 
 class GuideBuilder:
-    def __init__(self, num_blocks=3):
+    def __init__(
+        self, num_blocks=3, template_dir="fs42/guide_render/templates/", static_dir="fs42/guide_render/static/"
+    ):
         # ordered array of {"conf": station_config, "schedule": schedule}
-        # (template_dir/static_dir used to be constructor arguments pointing at
-        # fs42/guide_render/templates, a directory that does not exist and was
-        # never read.)
         self.num_blocks = num_blocks
+        self.template_dir = template_dir
+        self.static_dir = static_dir
 
     def build_view(self, normalize=True):
         view = {"rows": [], "meta": []}
@@ -96,6 +110,8 @@ class GuideBuilder:
             past_half = False
             start_time = now.replace(minute=0, second=1, microsecond=0)
 
+        schedule = PlayPointQuery()
+
         # each statio is a row
         for station in StationManager().stations:
             if station["hidden"]:
@@ -106,7 +122,7 @@ class GuideBuilder:
                 entries = [placeholder]
             else:
                 try:
-                    entries = ScheduleQuery.query_slot(station["network_name"], start_time, normalize)
+                    entries = ScheduleQuery.query_slot(station["network_name"], start_time, normalize, schedule)
                 except Exception:
                     # Create a single block that spans the entire 1.5 hour viewing window (5400 seconds)
                     placeholder = PreviewBlock("No programming data available", width=5400)

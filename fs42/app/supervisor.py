@@ -250,6 +250,9 @@ class Supervisor:
     def run(self) -> int:
         from fs42.app import launch_env
 
+        # Children (the web console's Manage page) can tell they are supervised.
+        os.environ["FS42_SUPERVISED"] = "1"
+
         _l.info("FieldStation42 %s starting", paths.app_version())
         _l.info("Launch environment: %s", launch_env.summary())
         for change in launch_env.changes():

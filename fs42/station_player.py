@@ -20,18 +20,6 @@ from fs42 import platform_compat
 # guide channel needs.  Imported lazily so a missing tk never stops playback.
 from fs42.autobump_agent import AutoBumpAgent
 
-# Try to import web_render_runner, but handle gracefully if PySide6 (with QtWebEngine)
-# isn't available -- web rendering is an optional feature.
-try:
-    from fs42.webrender.web_render import web_render_runner
-    WEB_RENDER_AVAILABLE = True
-except ImportError as e:
-    logging.getLogger("station_player").info(
-        "Web rendering disabled (PySide6 QtWebEngine not available): %s", e
-    )
-    WEB_RENDER_AVAILABLE = False
-    web_render_runner = None
-
 from fs42.reception import (
     ReceptionStatus,
     HLScrambledVideoFilter,
@@ -39,9 +27,8 @@ from fs42.reception import (
     ColorInvertedScrambledVideoFilter,
     ChunkyScrambledVideoFilter,
 )
-from fs42.liquid_manager import LiquidManager, PlayPoint, ScheduleNotFound, ScheduleQueryNotInBounds
-
-from fs42.liquid_schedule import LiquidSchedule
+from fs42.liquid_manager import PlayPoint, ScheduleNotFound
+from fs42.play_point_query import PlayPointQuery, SchedulePastEnd, ScheduleBeforeStart
 from fs42.station_manager import StationManager
 from fs42.slot_reader import SlotReader
 
@@ -95,13 +82,25 @@ def _guide_commands():
 
 
 def update_status_socket(
-    status, network_name, channel, title=None, timestamp="%Y-%m-%dT%H:%M:%S", duration=None, file_path=None, content_type=None
+    status,
+    network_name,
+    channel,
+    title=None,
+    timestamp="%Y-%m-%dT%H:%M:%S",
+    duration=None,
+    file_path=None,
+    content_type=None,
+    awaiting_pin=False,
+    pin_digits_entered=0,
+    metadata=None,
 ):
     status_obj = {
         "status": status,
         "network_name": network_name,
         "channel_number": channel,
         "timestamp": datetime.datetime.now().strftime(timestamp),
+        "awaiting_pin": awaiting_pin,
+        "pin_digits_entered": pin_digits_entered,
     }
     if title is not None:
         status_obj["title"] = title
@@ -111,6 +110,14 @@ def update_status_socket(
         status_obj["file_path"] = file_path
     if content_type is not None:
         status_obj["content_type"] = content_type
+    if metadata:
+        from fs42.nfo_agent import NFOAgent
+
+        # Metadata never overrides the player's own fields.
+        for key, value in metadata.items():
+            status_obj.setdefault(key, value)
+        if "content_rating" in metadata:
+            status_obj["content_rating"] = NFOAgent.normalize_content_rating(metadata["content_rating"])
     # Published through the sqlite state bus; ipc mirrors it to the legacy
     # runtime/play_status.socket file for existing user scripts.
     ipc.set_status(status_obj)
@@ -123,7 +130,10 @@ class PlayerState(Enum):
     CHANNEL_CHANGE = 4
     EXIT_COMMAND = 5
     PLAY_FILE = 6
-    RELOAD_STATIONS = 7
+    PARENTAL_CONTROLS = 7
+    NO_SCHEDULE = 8
+    BREAK_IN = 9
+    RELOAD_STATIONS = 10
 
 
 class PlayerOutcome:
@@ -218,6 +228,8 @@ class StationPlayer:
         if "start_mpv" in StationManager().server_conf:
             start_it = StationManager().server_conf["start_mpv"]
 
+        self.headless = StationManager().server_conf["headless"]
+
         if not mpv:
             self._l.info("Starting MPV instance")
 
@@ -245,15 +257,24 @@ class StationPlayer:
                 **_caption_options(bool(StationManager().server_conf.get("captions", False))),
                 "idle": True,
                 "force_window": True,
+                # Still images (title cards, PPV art) stay up until replaced.
+                "image_display_duration": "inf",
                 "script_opts": "osc-idlescreen=no",
                 "hr_seek": "yes",
             }
+            if self.headless:
+                # Upstream's "headless": audio only, no video window at all.
+                mpv_kwargs.pop("fs", None)
+                mpv_kwargs.pop("force_window", None)
+                mpv_kwargs.pop("autofit_larger", None)
+                mpv_kwargs["vo"] = "null"
+                mpv_kwargs["audio_display"] = "no"
             saved_volume = StationManager().server_conf.get("volume")
             if isinstance(saved_volume, (int, float)):
                 mpv_kwargs["volume"] = max(0, min(100, int(saved_volume)))
             from fs42 import gamescope
 
-            if start_it and gamescope.active():
+            if start_it and not self.headless and gamescope.active():
                 # Under gamescope mpv's Vulkan output trips gamescope's own
                 # WSI layer ("vkroots.h: Assertion `obj' failed") and mpv
                 # aborts as soon as its window opens.  The same renderer
@@ -275,8 +296,9 @@ class StationPlayer:
                 mpv_kwargs["quit_callback"] = self._on_mpv_quit
 
             self.mpv = MPV(**mpv_kwargs)
-            if start_it:
+            if start_it and not self.headless:
                 self._bind_menu_keys()
+                self._load_portal_input()
                 self._focus_video_window()
                 self.apply_video_effects()
         else:
@@ -298,9 +320,13 @@ class StationPlayer:
         self.overlay_queue = None
         self._guide_showing = False
         self._overlay_supported = None
+        self.parental_controls_process = None
+        self.parental_controls_queue = None
+        self.parental_unlocked_network = None
         self.scrambler = None
         self.now_playing_process = None
-        self.schedule_lock = None
+        self.schedule = PlayPointQuery()
+        self.on_play_point = None
         self._active_afx = None
         self._pending_response = None
         self.osd = None
@@ -548,6 +574,44 @@ class StationPlayer:
         except Exception as e:
             self._l.warning("Could not bind menu keys on mpv: %s", e)
 
+    def _load_portal_input(self):
+        """Let the web portal, drawn inside mpv in Game Mode, be clicked and typed into.
+
+        ``portal_input.lua`` stays idle until ``_set_portal_input(True)``.
+        """
+        self._portal_input = False
+        script = Path(__file__).parent / "menu" / "portal_input.lua"
+        if not script.is_file():
+            return
+        try:
+            self.mpv.command("load-script", str(script))
+            self.mpv.bind_event("client-message", self._on_client_message)
+        except Exception as e:
+            self._l.warning("Web portal input unavailable inside mpv: %s", e)
+
+    def _on_client_message(self, data):
+        """``script-message fs42-portal-input <json>`` from portal_input.lua."""
+        args = (data or {}).get("args") or []
+        if len(args) < 2 or args[0] != "fs42-portal-input":
+            return
+        try:
+            raw = json.loads(args[1])
+        except (TypeError, ValueError):
+            return
+        try:
+            ipc.push(ipc.TOPIC_MENU_INPUT, {"raw": raw})
+        except Exception as e:
+            self._l.debug("portal input forward failed: %s", e)
+
+    def _set_portal_input(self, on: bool):
+        if bool(on) == bool(getattr(self, "_portal_input", False)):
+            return
+        self._portal_input = bool(on)
+        try:
+            self.mpv.command("script-message", "fs42-portal", "on" if on else "off")
+        except Exception as e:
+            self._l.debug("Could not switch portal input %s: %s", "on" if on else "off", e)
+
     def _start_gamepad(self):
         try:
             from fs42.menu.gamepad import GamepadReader
@@ -593,6 +657,7 @@ class StationPlayer:
         ipc.set_state(ipc.KEY_MENU_OPEN, True)
         ipc.set_state(ipc.KEY_INPUT_CAPTURE, False)
         ipc.set_state(ipc.KEY_MENU_FRAME, None)
+        ipc.set_state(ipc.KEY_PORTAL_INPUT, False)
         ipc.set_state(ipc.KEY_VIDEO_PID, self._mpv_pid())
         self._menu_frame_serial = None
         if self._menu_in_mpv():
@@ -628,6 +693,8 @@ class StationPlayer:
         self._menu_frame_serial = None
         ipc.set_state(ipc.KEY_MENU_SURFACE, None)
         ipc.set_state(ipc.KEY_MENU_FRAME, None)
+        ipc.set_state(ipc.KEY_PORTAL_INPUT, False)
+        self._set_portal_input(False)
         self._focus_video_window()
         if self._menu_fullscreen_dropped:
             try:
@@ -643,6 +710,10 @@ class StationPlayer:
             return
         if self.menu_process is not None:
             self._show_menu_frame()
+            try:
+                self._set_portal_input(bool(ipc.get_state(ipc.KEY_PORTAL_INPUT)))
+            except Exception:
+                pass
 
     def _menu_in_mpv(self) -> bool:
         """Draw the menu inside the video window instead of as its own window.
@@ -700,16 +771,12 @@ class StationPlayer:
                 manager.guide_config = station
             elif station["network_type"] == "web" and "static/customguide/customguide.html" in station.get("web_url", ""):
                 manager.guide_config = station
-        LiquidManager().reload_schedules()
         self._l.info("Reloaded %d station(s)", len(manager.stations))
 
     def load_up(self):
-        start_time = time.perf_counter()
-        liquid = LiquidManager()
-        liquid_init_time = time.perf_counter() - start_time
-        self._l.info(f"LiquidManager() initialization took {liquid_init_time:.3f} seconds")
+        # Upstream dropped the up-front LiquidManager load: play points are
+        # read straight from the database now (PlayPointQuery).
         self.warm_guide()
-
     def show_text(self, text, duration=4):
         self.mpv.command("show-text", text, duration)
 
@@ -829,6 +896,180 @@ class StationPlayer:
 
         return False
 
+    @staticmethod
+    def is_non_interrupting(response):
+        return response.status == PlayerState.SUCCESS
+
+    def _start_parental_controls_overlay(self, network_name):
+        self._close_parental_controls_overlay()
+
+        if self.headless:
+            return
+
+        try:
+            from fs42.overlay.parental_controls import run_parental_controls
+
+            self.parental_controls_queue = multiprocessing.Queue()
+            self.parental_controls_process = run_parental_controls(
+                network_name,
+                self.parental_controls_queue,
+                self._parental_controls_theme(),
+            )
+            self._update_parental_controls_overlay()
+        except Exception as e:
+            self._l.warning(f"Could not start parental controls overlay: {e}")
+            self.parental_controls_process = None
+            self.parental_controls_queue = None
+
+    def _update_parental_controls_overlay(self, digits=0, error=False):
+        if self.parental_controls_queue:
+            self.parental_controls_queue.put({
+                "digits": digits,
+                "error": error
+            })
+
+    def _close_parental_controls_overlay(self):
+        if self.parental_controls_queue:
+            try:
+                self.parental_controls_queue.put({"close": True})
+            except Exception:
+                pass
+
+        if self.parental_controls_process and self.parental_controls_process.is_alive():
+            try:
+                self.parental_controls_process.join(timeout=0.2)
+                if self.parental_controls_process.is_alive():
+                    self.parental_controls_process.terminate()
+                    self.parental_controls_process.join(timeout=0.2)
+                if self.parental_controls_process.is_alive():
+                    self.parental_controls_process.kill()
+                    self.parental_controls_process.join(timeout=0.1)
+            except Exception as e:
+                self._l.warning(f"Error terminating parental controls overlay: {e}")
+
+        self.parental_controls_process = None
+        self.parental_controls_queue = None
+
+    def _parental_controls_pin(self):
+        pin = str(StationManager().server_conf.get("parental_controls_pin", ""))
+        if len(pin) == 4 and pin.isdigit():
+            return pin
+
+        if pin:
+            self._l.warning("parental_controls_pin must be exactly 4 digits")
+        return None
+
+    def _parental_controls_theme(self):
+        theme = StationManager().server_conf.get("parental_controls_theme", "minimal")
+        if theme in ("classic", "modern", "minimal"):
+            return theme
+
+        self._l.warning(f"Unknown parental_controls_theme: {theme}")
+        return "minimal"
+
+    def _parental_controls_required(self, network_name):
+        if not self._parental_controls_pin():
+            return False
+
+        station_config = StationManager().station_by_name(network_name)
+        if not station_config:
+            return False
+
+        station_conf = station_config.get("station_conf", {})
+        return bool(
+            station_config.get("parental_controls")
+            or station_conf.get("parental_controls")
+        )
+
+    def prompt_parental_controls(self, station_config):
+        network_name = station_config["network_name"]
+        channel_number = station_config["channel_number"]
+        pin = self._parental_controls_pin()
+
+        if not pin:
+            return PlayerOutcome(PlayerState.SUCCESS)
+
+        entered = ""
+        self.stop_player()
+        self._start_parental_controls_overlay(network_name)
+        update_status_socket(
+            "playing",
+            network_name,
+            channel_number,
+            title="Parental Controls",
+            awaiting_pin=True,
+            pin_digits_entered=0,
+        )
+
+        try:
+            while True:
+                response = self.input_check_fn()
+                if not response:
+                    time.sleep(0.05)
+                    continue
+
+                if self.handle_runtime_command_outcome(response):
+                    continue
+
+                if response.status != PlayerState.SUCCESS:
+                    return response
+
+                if not isinstance(response.payload, str):
+                    continue
+
+                if response.payload.startswith("parental_digit:"):
+                    digit = response.payload.split(":", 1)[1]
+                    if not digit.isdigit() or len(digit) != 1:
+                        continue
+
+                    entered += digit
+                    self._update_parental_controls_overlay(len(entered), False)
+                    update_status_socket(
+                        "playing",
+                        network_name,
+                        channel_number,
+                        title="Parental Controls",
+                        awaiting_pin=True,
+                        pin_digits_entered=len(entered),
+                    )
+
+                    if len(entered) >= len(pin):
+                        if entered == pin:
+                            self.parental_unlocked_network = network_name
+                            return PlayerOutcome(PlayerState.SUCCESS)
+
+                        entered = ""
+                        self._update_parental_controls_overlay(0, True)
+                        update_status_socket(
+                            "playing",
+                            network_name,
+                            channel_number,
+                            title="Parental Controls",
+                            awaiting_pin=True,
+                            pin_digits_entered=0,
+                        )
+
+                elif response.payload == "parental_clear":
+                    entered = ""
+                    self._update_parental_controls_overlay(0, False)
+                    update_status_socket(
+                        "playing",
+                        network_name,
+                        channel_number,
+                        title="Parental Controls",
+                        awaiting_pin=True,
+                        pin_digits_entered=0,
+                    )
+        finally:
+            self._close_parental_controls_overlay()
+            update_status_socket(
+                "idle",
+                network_name,
+                channel_number,
+                awaiting_pin=False,
+                pin_digits_entered=0,
+            )
+
     def _close_now_playing(self):
         # terminate the Now Playing overlay if it's running
         if self.now_playing_process and self.now_playing_process.is_alive():
@@ -856,10 +1097,16 @@ class StationPlayer:
         lines = NFOAgent.overlay_lines(meta)
         return NFOData(lines) if lines else None
 
+    def _read_playback_metadata(self, file_path):
+        from fs42.metadata_io import MetadataIO
+        return MetadataIO.read(file_path) or {}
+
     def _show_now_playing(self, file_path):
         # show the Now Playing overlay for an audio file
         import time
         self._close_now_playing()
+        if self.headless:
+            return
         # give a brief moment for cleanup
         time.sleep(0.1)
 
@@ -939,6 +1186,8 @@ class StationPlayer:
         self._stop_guide_process()
         self._stop_overlay()
 
+        self._close_parental_controls_overlay()
+
         # Terminate any running now playing overlay
         self._l.info("Terminating now playing overlay")
         self._close_now_playing()
@@ -970,13 +1219,13 @@ class StationPlayer:
         self.mpv.vf = self.reception.filter()
 
     def update_reception(self):
-        if not self.reception.is_perfect():
-            self.reception.improve()
-            # did that get us below threshhold?
-            if self.reception.is_perfect():
-                self.mpv.vf = ""
-            else:
-                self.mpv.vf = self.reception.filter()
+        if self.reception.is_perfect():
+            return
+        self.reception.improve()
+        try:
+            self.mpv.vf = "" if self.reception.is_perfect() else self.reception.filter()
+        except TimeoutError:
+            self._l.warning("mpv did not respond to reception filter update")
 
     def play_file(self, file_path, file_duration=None, offset_seconds=None, is_stream=False, title="Unknown", content_type=None, media_type=None):
         try:
@@ -1001,6 +1250,15 @@ class StationPlayer:
                         if file_duration
                         else "n/a"
                     )
+                    metadata = {}
+                    if media_type == "video" and not is_stream:
+                        try:
+                            metadata = self._read_playback_metadata(file_path)
+                        except Exception as e:
+                            self._l.warning(
+                                f"Could not read playback metadata: {e}"
+                            )
+
                     update_status_socket(
                         "playing",
                         self.station_config["network_name"],
@@ -1010,6 +1268,7 @@ class StationPlayer:
                         duration=duration,
                         file_path=file_path,
                         content_type=content_type,
+                        metadata=metadata,
                     )
                           
                 else:
@@ -1079,7 +1338,11 @@ class StationPlayer:
                             return False
                         if is_stream:
                             response = self.input_check_fn()
-                            if response and not self.handle_runtime_command_outcome(response):
+                            if (
+                                response
+                                and not self.handle_runtime_command_outcome(response)
+                                and not self.is_non_interrupting(response)
+                            ):
                                 self._pending_response = response
                                 self._set_start(None)
                                 return False
@@ -1118,7 +1381,7 @@ class StationPlayer:
                 self._l.info(f"Media type: {media_type}, Content type: {content_type}")
                 if media_type == 'audio' and content_type == 'feature':
                     self._show_now_playing(file_path)
-                elif media_type == 'video':
+                elif media_type == 'video' and not self.headless:
                     # Always close any existing overlay when a new video starts,
                     # then spawn a new one only if this video has an NFO sidecar.
                     self._close_now_playing()
@@ -1281,7 +1544,9 @@ class StationPlayer:
         self._l.info(f"Play and wait on file {file_path}")
         self._close_now_playing()
         self.mpv.vf = ""
-        self.mpv.af = ""
+        if self._active_afx:
+            self.mpv.command("af", "remove", self._active_afx)
+            self._active_afx = None
         self.mpv.command("playlist-clear")
         self.mpv.command("loadfile", file_path, "replace")
         self.mpv.loop_playlist = "inf"
@@ -1304,7 +1569,59 @@ class StationPlayer:
             if response:
                 if self.handle_runtime_command_outcome(response):
                     continue
+                if self.is_non_interrupting(response):
+                    self._l.debug(f"Ignoring non-interrupting command during playback: {response.payload}")
+                    continue
                 self._close_now_playing()
+                return response
+
+    def play_break_in(self, file_path):
+        self._l.info(f"Break-in with file {file_path}")
+        self._close_now_playing()
+        self.mpv.vf = ""
+        if self._active_afx:
+            self.mpv.command("af", "remove", self._active_afx)
+            self._active_afx = None
+        self.mpv.command("playlist-clear")
+        self.mpv.loop_playlist = "no"
+        self.mpv.loop_file = "no"
+        self.mpv.command("loadfile", file_path, "replace")
+        self.current_playing_file_path = file_path
+
+        if self.station_config:
+            update_status_socket(
+                "playing",
+                self.station_config["network_name"],
+                self.station_config["channel_number"],
+                "Break-In",
+                file_path=file_path,
+            )
+
+        timeout_seconds = StationManager().server_conf.get("video_seek_timeout", 10)
+        start_deadline = time.time() + timeout_seconds
+        started = False
+
+        while True:
+            time.sleep(0.05)
+            try:
+                if not started:
+                    started = self.mpv.time_pos is not None
+                elif self.mpv.idle_active:
+                    self._l.info("Break-in finished, returning to programming")
+                    return PlayerOutcome(PlayerState.SUCCESS)
+            except Exception as e:
+                self._l.debug(f"mpv property read failed during break-in: {e}")
+            if not started and time.time() > start_deadline:
+                self._l.error(f"Timeout waiting for break-in to start on {file_path}")
+                return PlayerOutcome(PlayerState.SUCCESS)
+
+            response = self.input_check_fn()
+            if response:
+                if self.handle_runtime_command_outcome(response):
+                    continue
+                if self.is_non_interrupting(response):
+                    self._l.debug(f"Ignoring non-interrupting command during break-in: {response.payload}")
+                    continue
                 return response
 
     def play_file_list(self, file_list):
@@ -1515,6 +1832,9 @@ class StationPlayer:
             if response:
                 if self.handle_runtime_command_outcome(response):
                     continue
+                if self.is_non_interrupting(response):
+                    self._l.debug(f"Ignoring non-interrupting command on guide channel: {response.payload}")
+                    continue
                 self._l.info("Hiding the guide channel")
                 self._guide_showing = False
                 self._overlay_send("hide")
@@ -1527,16 +1847,27 @@ class StationPlayer:
         return PlayerOutcome(PlayerState.SUCCESS)
 
 
+    def stop_player(self):
+        try:
+            self.mpv.stop()
+            self.current_playing_file_path = None
+        except Exception:
+            self._l.error(f"Failed to stop player - might not be running")
 
     def show_web(self, web_config, blocking=True):
-        if not WEB_RENDER_AVAILABLE:
-            self._l.error("Web rendering not available - PySide6 not installed")
+        # imported here because PySide6 is slow to load and only web channels need it
+        try:
+            from fs42.webrender.web_render import web_render_runner
+        except ImportError as e:
+            self._l.error(f"Web rendering not available - PySide6 QtWebEngine not installed: {e}")
             msg = "Web rendering requires PySide6 to be installed and configured. Please check documentation."
             return PlayerOutcome(PlayerState.EXIT_COMMAND, msg)
 
+        ctx = multiprocessing.get_context("spawn")
+
         # create the pipe to communicate with the web channel
-        self.web_queue = multiprocessing.Queue()
-        self.web_process = multiprocessing.Process(
+        self.web_queue = ctx.Queue()
+        self.web_process = ctx.Process(
             target=web_render_runner,
             args=(
                 web_config,
@@ -1603,6 +1934,8 @@ class StationPlayer:
                     if self.web_queue:
                         self.web_queue.put(f"key:{key_name}")
                         self._l.info(f"Forwarded key '{key_name}' to web process")
+                elif self.is_non_interrupting(response):
+                    self._l.debug(f"Ignoring non-interrupting command on web channel: {response.payload}")
                 else:
                     self._l.info("Sending the web channel shutdown command")
                     self.web_queue.put("hide_window")
@@ -1612,42 +1945,29 @@ class StationPlayer:
                     return response
         return PlayerOutcome(PlayerState.SUCCESS)
 
-    def schedule_panic(self, network_name):
-        self._l.critical("*********************Schedule Panic*********************")
-        self._l.critical(f"Schedule not found for {network_name} - attempting to generate a one-day extention")
-        if self.schedule_lock:
-            self.schedule_lock.acquire()
-        try:
-            schedule = LiquidSchedule(StationManager().station_by_name(network_name))
-            # A schedule that ended in the past is thrown away by the
-            # schedule builder; one that ends later today or tomorrow just
-            # needs another day.  Either way one call is enough.
-            schedule.add_days(1)
-            self._l.warning(f"Schedule extended for {network_name} - reloading schedules now")
-            LiquidManager().reload_schedules()
-        except Exception as e:
-            self._l.error(f"Schedule panic failed for {network_name}: {e}")
-        finally:
-            if self.schedule_lock:
-                self.schedule_lock.release()
-
     def play_slot(self, network_name, when):
-        liquid = LiquidManager()
+        if self._parental_controls_required(network_name):
+            if self.parental_unlocked_network != network_name:
+                return PlayerOutcome(PlayerState.PARENTAL_CONTROLS, network_name)
 
         try:
-            play_point = liquid.get_play_point(network_name, when)
+            play_point = self.schedule.get_play_point(network_name, when)
             self._current_playing = play_point
-        except (ScheduleNotFound, ScheduleQueryNotInBounds):
-            self.schedule_panic(network_name)
-            self._l.warning(f"Schedules reloaded - retrying play for: {network_name}")
-            # fail so we can return and try again
+        except (ScheduleNotFound, SchedulePastEnd) as e:
+            self._l.debug(f"No schedule to play for {network_name}: {e}")
+            return PlayerOutcome(PlayerState.NO_SCHEDULE, network_name)
+        except ScheduleBeforeStart as e:
+            self._l.error(f"Can't play {network_name}, building more schedule won't help: {e}")
             return PlayerOutcome(PlayerState.FAILED)
-        
+
         if play_point is None:
             self.current_playing_file_path = None
             self.current_playing_block_title = None
             return PlayerOutcome(PlayerState.FAILED)
-        
+
+        if self.on_play_point:
+            self.on_play_point()
+
         return self._play_from_point(play_point)
 
     def _play_from_point(self, play_point: PlayPoint):
@@ -1721,7 +2041,10 @@ class StationPlayer:
                             self.update_reception()
                         else:
                             if self.scrambler:
-                                self.mpv.vf = self.scrambler.update_filter()
+                                try:
+                                    self.mpv.vf = self.scrambler.update_filter()
+                                except TimeoutError:
+                                    self._l.warning("mpv did not respond to scrambler filter update")
 
                         # Calculate time remaining based on wall clock
                         time_remaining = (target_end_time - datetime.datetime.now()).total_seconds()
@@ -1782,6 +2105,9 @@ class StationPlayer:
                             response = self.input_check_fn()
                             if response:
                                 if self.handle_runtime_command_outcome(response):
+                                    continue
+                                if self.is_non_interrupting(response):
+                                    self._l.debug(f"Ignoring non-interrupting command during slot: {response.payload}")
                                     continue
                                 if response.status == PlayerState.CHANNEL_CHANGE:
                                     if stream_is_down:

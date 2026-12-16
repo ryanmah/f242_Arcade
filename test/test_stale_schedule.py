@@ -21,6 +21,7 @@ def _schedule(end_time, network_type="loop"):
     schedule._l = logging.getLogger("Liquid")
     schedule.conf = {"network_name": "Old", "network_type": network_type}
     schedule._blocks = [types.SimpleNamespace(end_time=end_time)] if end_time else []
+    schedule._end_time = lambda: end_time      # read from the database upstream
     schedule.calls = []
     schedule._flood = lambda start, end: schedule.calls.append(("flood", start, end))
     schedule._fluid = lambda start, end: schedule.calls.append(("fluid", start, end))

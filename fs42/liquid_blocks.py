@@ -113,7 +113,7 @@ class LiquidBlock:
         # Prefer chapter markers over black detection
         break_points = _fluid.get_chapters(self.content.realpath)
         if not break_points:
-            # Fall back to black detection if no chapters
+            # Fall back to legacy black-detect breaks cached by the retired -b scanner
             break_points = _fluid.get_breaks(self.content.realpath)
 
         strict_count = None
@@ -173,6 +173,7 @@ class LiquidBlock:
                 bump_dir=self.bump_override,
                 strict_count=strict_count,
                 lookahead=self.lookahead,
+                break_strategy=self.break_strategy,
             )
             
         else:
@@ -257,6 +258,7 @@ class LiquidClipBlock(LiquidBlock):
                 self.start_time, diff, commercial_dir=self.commercial_override, bump_dir=self.bump_override,
                 strict_count=strict_count,
                 lookahead=self.lookahead,
+                break_strategy=self.break_strategy,
             )
         else:
             self.reel_blocks = []
@@ -264,6 +266,21 @@ class LiquidClipBlock(LiquidBlock):
         self.plan = ReelCutter.cut_reels_into_clips(
             self.content, self.reel_blocks, self.break_strategy, self.start_bump, self.end_bump
         )
+
+class LiquidWebBlock(LiquidBlock):
+    def __init__(self, content, start_time, end_time, title=None, break_strategy="standard", break_info=None, sign_off=None):
+        super().__init__(content, start_time, end_time, title, break_strategy, break_info)
+        self.sign_off = sign_off
+
+    def make_plan(self, catalog):
+        self.plan = []
+        remaining = (self.end_time - self.start_time).total_seconds()
+        for _c in [self.sign_off, self.content]:
+            if _c is None or remaining <= 0:
+                continue
+            duration = min(float(_c.duration), remaining)
+            self.plan.append(BlockPlanEntry(_c.path, 0, duration, content_type=_c.content_type, media_type=_c.media_type))
+            remaining -= duration
 
 
 class LiquidOffAirBlock(LiquidBlock):
@@ -293,40 +310,40 @@ class LiquidOffAirBlock(LiquidBlock):
             self.plan.append(BlockPlanEntry(_content.path, 0, duration, content_type=_content.content_type, media_type=_content.media_type))
 
 
+def loop_clips(content, shuffle=False):
+    """Endless stream of loop content, shared across blocks so each one continues where the last left off."""
+    clips = [c for c in content if c.duration and c.duration > 0]
+    if not clips:
+        raise ValueError("Loop channel has no content with a duration")
+    if shuffle:
+        random.shuffle(clips)
+    while True:
+        yield from clips
+        if shuffle:
+            random.shuffle(clips)
+
+
 class LiquidLoopBlock(LiquidBlock):
-    def __init__(self, content, start_time, end_time, title=None, break_strategy="standard", break_info=None, shuffle=False):
+    def __init__(self, content, start_time, end_time, title=None, break_strategy="standard", break_info=None, clips=None):
         super().__init__(content, start_time, end_time, title, break_strategy, break_info)
-        self.shuffle = shuffle
+        self.clips = clips
 
     def __str__(self):
         return f"{self.start_time.strftime('%m/%d %H:%M')} - {self.end_time.strftime('%H:%M')} - {self.title} - LOOP"
 
     def make_plan(self, catalog):
+        # whole clips only: the last one may run past end_time, which then moves to where it actually ends
         if not self.content:
             raise ValueError("LiquidLoopBlock requires content")
+        if self.clips is None:
+            self.clips = loop_clips(self.content)
         entries = []
-        keep_going = True
-        current_mark: datetime.datetime = self.start_time
-        next_mark: datetime.datetime = None
-        current_index = 0
-        while keep_going:
-            clip = self.content[current_index]
-            next_mark = current_mark + datetime.timedelta(seconds=clip.duration)
-            duration = clip.duration
-            if next_mark < self.end_time:
-                current_index += 1
-                if current_index >= len(self.content):
-                    current_index = 0
-                    if self.shuffle:
-                        random.shuffle(self.content)
-
-            else:
-                keep_going = False
-                duration = (self.end_time - current_mark).total_seconds()
-
-            entries.append(BlockPlanEntry(clip.path, 0, duration, content_type=clip.content_type, media_type=clip.media_type))
-
-            current_mark = next_mark
+        current_mark = self.start_time
+        while current_mark < self.end_time:
+            clip = next(self.clips)
+            entries.append(BlockPlanEntry(clip.path, 0, clip.duration, content_type=clip.content_type, media_type=clip.media_type))
+            current_mark += datetime.timedelta(seconds=clip.duration)
+        self.end_time = current_mark
         self.plan = entries
 
 

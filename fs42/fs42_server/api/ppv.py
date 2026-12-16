@@ -9,6 +9,7 @@ from fs42.fs42_server.api.player import send_player_command
 from fs42.station_manager import StationManager
 from fs42.nfo_agent import NFOAgent
 from .tmdb_helper import get_tmdb_helper
+from .player import connected_command_queue, send_web_key
 
 router = APIRouter(prefix="/ppv", tags=["ppv"])
 
@@ -322,6 +323,8 @@ async def play_file(channel_number: int, play_request: PlayFileRequest, request:
             message=f"Play command sent for: {os.path.basename(play_request.file_path)}"
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error sending play command: {e}")
         raise HTTPException(
@@ -329,14 +332,7 @@ async def play_file(channel_number: int, play_request: PlayFileRequest, request:
             detail=f"Failed to send play command: {str(e)}"
         )
 
-@router.post("/{channel_number}/key/{key_name}")
+@router.post("/{channel_number}/key/{key_name}", deprecated=True)
 async def send_key(channel_number: int, key_name: str, request: Request):
-    """Send a keypress to the PPV web channel."""
-    allowed_keys = {"PageUp", "PageDown", "Enter"}
-    if key_name not in allowed_keys:
-        raise HTTPException(status_code=400, detail=f"Key must be one of: {allowed_keys}")
-    try:
-        send_player_command(request, {"command": "web_key", "key": key_name})
-        return {"success": True, "key": key_name}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    """Deprecated alias for POST /player/web/key/{key_name}."""
+    return await send_web_key(key_name, request)

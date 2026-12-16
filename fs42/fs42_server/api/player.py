@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Request, HTTPException
 import json
+import os
 import re
 import platform
 import shutil
@@ -8,9 +9,24 @@ import subprocess
 from fs42 import ipc
 from fs42 import platform_compat
 from fs42.station_manager import StationManager
+from fs42.fs42_server.api.media import PROJECT_ROOT
 
 router = APIRouter(prefix="/player", tags=["player"])
 
+
+class _PlayerCommandQueue:
+    """Upstream code calls connected_command_queue(request).put(payload);
+    here that goes through send_player_command (queue or state bus)."""
+
+    def __init__(self, request):
+        self.request = request
+
+    def put(self, payload):
+        send_player_command(self.request, payload)
+
+
+def connected_command_queue(request: Request):
+    return _PlayerCommandQueue(request)
 @router.get("/info")
 async def get_info():
     """Get system information including CPU temp, memory usage, and CPU usage"""
@@ -216,6 +232,19 @@ async def show_guide(request:Request):
     send_player_command(request, {"command": "guide"})
     return {"status" : "ok"}
 
+
+WEB_KEYS = {"PageUp", "PageDown", "Enter", "NavLeft", "NavRight"}
+
+
+@router.post("/web/key/{key_name}")
+async def send_web_key(key_name: str, request: Request):
+    """Send a navigation key to the web channel that is currently playing."""
+    if key_name not in WEB_KEYS:
+        raise HTTPException(status_code=400, detail=f"Key must be one of: {sorted(WEB_KEYS)}")
+    command_queue = connected_command_queue(request)
+    command_queue.put({"command": "web_key", "key": key_name})
+    return {"success": True, "key": key_name}
+
 @router.get("/commands/stop")
 @router.post("/commands/stop")
 async def player_stop(request: Request):
@@ -266,6 +295,23 @@ async def mpv_cycle_audio(request: Request):
     return await _queue_mpv_command(request, "cycle_audio")
 
 
+@router.post("/parental/digit/{digit}")
+async def parental_digit(request: Request, digit: str):
+    if not digit.isdigit() or len(digit) != 1:
+        raise HTTPException(status_code=400, detail="Digit must be a single number.")
+
+    command_queue = connected_command_queue(request)
+    command_queue.put({"command": "parental_digit", "digit": digit})
+    return {"handled": True}
+
+
+@router.post("/parental/clear")
+async def parental_clear(request: Request):
+    command_queue = connected_command_queue(request)
+    command_queue.put({"command": "parental_clear"})
+    return {"handled": True}
+
+
 @router.post("/ticker")
 async def show_ticker(request: Request):
     data = await request.json()
@@ -277,6 +323,25 @@ async def show_ticker(request: Request):
         "iterations": data.get("iterations", 2),
     })
     return {"status": "success"}
+
+
+@router.post("/break-in")
+async def break_in(request: Request):
+    """Interrupt programming with a video, then return to the schedule."""
+    command_queue = connected_command_queue(request)
+    data = await request.json()
+    file_path = (data.get("file_path") or "").strip()
+    if not file_path:
+        raise HTTPException(status_code=400, detail="file_path is required.")
+    # Relative paths are relative to the data folder (upstream: the checkout).
+    from fs42 import paths as _paths
+
+    resolved = str(_paths.resolve_user_path(file_path) or os.path.normpath(os.path.join(PROJECT_ROOT, file_path)))
+    if not os.path.isfile(resolved):
+        raise HTTPException(status_code=404, detail=f"File not found: {resolved}")
+    command_queue.put({"command": "break_in", "file_path": resolved})
+    return {"status": "success", "file_path": resolved}
+
 
 @router.get("/volume/up")
 @router.post("/volume/up")

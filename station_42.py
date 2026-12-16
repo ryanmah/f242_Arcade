@@ -8,7 +8,7 @@ from rich.panel import Panel
 from rich import style
 
 from fs42.catalog import ShowCatalog
-from fs42.station_manager import StationManager
+from fs42.station_manager import StationManager, StationConfigError
 from fs42.liquid_manager import LiquidManager
 from fs42.liquid_schedule import LiquidSchedule
 from fs42.fluid_builder import FluidBuilder
@@ -95,7 +95,7 @@ def build_parser():
     parser.add_argument(
         "-b",
         "--break_detect_dir",
-        help="Scan for points break insertion point in media files in the provided directory. (VERY experimental)",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "-t",
@@ -141,7 +141,7 @@ def build_parser():
         "-f",
         "--force",
         action="store_true",
-        help="With -r or -x will force deletion of schedules and catalogs if they are failing. Won't reset sequences, file cache or breakpoints",
+        help="With -r or -x will force deletion of schedules and catalogs if they are failing. Won't reset sequences, file cache, chapter markers or legacy break points",
     )
     parser.add_argument(
         "--skip_chapter_scan",
@@ -156,7 +156,7 @@ def build_parser():
     parser.add_argument(
         "--reset_breaks",
         action="store_true",
-        help="Clear all cached break points from the database",
+        help="Clear all legacy black-detect break points from the database",
     )
     parser.add_argument(
         "-v",
@@ -207,7 +207,7 @@ def main():
             if station["_has_schedule"]:
                 _l.info(f"Resetting schedule for {station['network_name']}")
                 try:
-                    LiquidManager().reset_schedule(station, args.force)
+                    LiquidManager().reset_schedule(station)
                     success_messages.append(
                         f"Successfully reset schedule for {station['network_name']}"
                     )
@@ -493,9 +493,11 @@ def main():
                     )
 
     if args.break_detect_dir is not None:
-        _l.info("Scanning for break detection points in media files...")
-        FluidBuilder().scan_breaks(args.break_detect_dir)
-        success_messages.append("I scanned for break detection points")
+        console.print(
+            "[yellow]Black-frame break detection (-b) is deprecated and no longer scans. "
+            "Embed chapter markers in your video files instead, e.g. with chapter-marker-thingy: "
+            "https://github.com/shane-mason/chapter-marker-thingy[/yellow]"
+        )
 
     if args.chapter_detect_dir is not None:
         _l.info("Scanning for chapter markers in media files...")
@@ -604,4 +606,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except StationConfigError as e:
+        logging.getLogger("Station42").error(str(e))
+        sys.exit(-1)

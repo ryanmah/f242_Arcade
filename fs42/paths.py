@@ -528,11 +528,20 @@ def first_run_seed(force_examples=False) -> bool:
     refresh = force_examples or previous != app_version()
 
     # Documentation-grade assets: refresh on upgrade.
-    _copy_tree(resources("confs", "examples"), confs("examples"), overwrite=refresh)
+    # Upstream moved the examples from confs/examples to docs/examples.
+    examples = resources("docs", "examples")
+    if not examples.is_dir():
+        examples = resources("confs", "examples")
+    _copy_tree(examples, confs("examples"), overwrite=refresh)
     _copy_tree(resources("osd", "examples"), data("osd", "examples"), overwrite=refresh)
 
     # User-owned: never overwrite.
-    _copy_file(resources("osd", "osd.json"), osd_conf(), overwrite=False)
+    # Upstream ships it as osd.json.example now, so a checkout's own osd.json
+    # stays untracked.
+    osd_default = resources("osd", "osd.json")
+    if not osd_default.exists():
+        osd_default = resources("osd", "osd.json.example")
+    _copy_file(osd_default, osd_conf(), overwrite=False)
 
     main_config = confs("main_config.json")
     if not main_config.exists():

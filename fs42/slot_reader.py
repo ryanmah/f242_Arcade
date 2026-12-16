@@ -1,5 +1,6 @@
 from datetime import datetime
 import copy
+import logging
 import random
 import math
 
@@ -7,23 +8,8 @@ from fs42 import timings
 
 
 class SlotReader:
+
     @staticmethod
-    def get_tag(conf, when: datetime):
-        response = None
-        slot = SlotReader.get_slot(conf, when)
-        if slot and "tags" in slot:
-            tags = slot["tags"]
-
-            if type(tags) is list:
-                if len(tags) == 1 or when.minute < 30:
-                    response = tags[0]
-                else:
-                    response = tags[1]
-            else:
-                response = tags
-
-        return response
-
     def get_tag_from_slot(slot, when: datetime):
         response = None
         tag_index = None
@@ -64,12 +50,12 @@ class SlotReader:
             parts = [part.strip() for part in date_key.split(" - ")]
 
             if len(parts) == 1:
-                parsed = datetime.strptime(parts[0], "%B %d")
+                parsed = datetime.strptime(f"{when.year} {parts[0]}", "%Y %B %d")
                 return parsed.month == when.month and parsed.day == when.day
 
             if len(parts) == 2:
-                start = datetime.strptime(parts[0], "%B %d")
-                end = datetime.strptime(parts[1], "%B %d")
+                start = datetime.strptime(f"{when.year} {parts[0]}", "%Y %B %d")
+                end = datetime.strptime(f"{when.year} {parts[1]}", "%Y %B %d")
 
                 current_md = (when.month, when.day)
                 start_md = (start.month, start.day)
@@ -87,6 +73,29 @@ class SlotReader:
             return False
 
     @staticmethod
+    def is_date_key(date_key):
+        # "Month Day" or "Month Day - Month Day"; anything else may be a custom holiday name
+        parts = [part.strip() for part in date_key.split(" - ")]
+        if len(parts) not in (1, 2):
+            return False
+        try:
+            for part in parts:
+                datetime.strptime(f"2000 {part}", "%Y %B %d")
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _holiday_key_matches(date_key, when: datetime):
+        # imported here - schedule_hint pulls in station_manager, which imports this module
+        from fs42.schedule_hint import CustomHolidayHint
+
+        try:
+            return CustomHolidayHint(date_key).hint(when)
+        except ValueError:
+            return False
+
+    @staticmethod
     def _get_date_override(conf, when: datetime):
         overrides = conf.get("date_overrides", {})
 
@@ -94,7 +103,10 @@ class SlotReader:
             return None
 
         for date_key, override_conf in overrides.items():
-            if SlotReader._date_key_matches(date_key, when):
+            if SlotReader.is_date_key(date_key):
+                if SlotReader._date_key_matches(date_key, when):
+                    return override_conf
+            elif SlotReader._holiday_key_matches(date_key, when):
                 return override_conf
 
         return None
@@ -112,6 +124,19 @@ class SlotReader:
 
         return None
 
+    @staticmethod
+    def get_break_info(conf, when: datetime):
+        slot, slot_num = SlotReader.get_slot(conf, when)
+        if slot is None:
+            slot = {}
+        break_info = {
+            "break_strategy" : slot.get("break_strategy", None),
+            "start_bump" : slot.get("start_bump", None),
+            "end_bump"  : slot.get("end_bump", None),
+        }
+        return break_info
+
+    @staticmethod
     def get_slot(conf, when: datetime):
         slot_number = str(when.hour)
         day_str = timings.DAYS[when.weekday()]
@@ -119,13 +144,13 @@ class SlotReader:
         # highest priority: exact date override
         date_override = SlotReader._get_date_override(conf, when)
         if date_override and slot_number in date_override:
-            return date_override[slot_number]
+            return date_override[slot_number], slot_number
 
         # second priority: week override for date range
         week_override = SlotReader._get_week_override(conf, when)
         if week_override is not None:
             if day_str in week_override and slot_number in week_override[day_str]:
-                return week_override[day_str][slot_number]
+                return week_override[day_str][slot_number], slot_number
 
         # fallback: normal weekday schedule
         response = None
@@ -133,13 +158,13 @@ class SlotReader:
             if slot_number in conf[day_str]:
                 response = conf[day_str][slot_number]
 
-        return response
+        return response, slot_number
 
     @staticmethod
-    def _smooth_week(source_days, target_days, network_name, where=""):
+    def _smooth_week(source_days, target_days, network_name, where="", days=timings.DAYS, strict=True):
         # smooths tags across slot boundaries for one week-shaped mapping of day -> slots
         last_tag = None
-        for day_index in timings.DAYS:
+        for day_index in days:
             if day_index not in source_days:
                 continue
             for slot_index in timings.OPERATING_HOURS:
@@ -150,10 +175,14 @@ class SlotReader:
                     elif "continued" in source_days[day_index][slot_index]:
                         if source_days[day_index][slot_index]["continued"]:
                             if last_tag is None:
-                                raise ValueError(
+                                message = (
                                     f"'continued' at hour {slot_index} on {day_index} {where}for "
                                     f"'{network_name}' has no preceding tags slot to inherit from"
                                 )
+                                if strict:
+                                    raise ValueError(message)
+                                logging.getLogger("SLOTREADER").warning(f"{message} - it will be off air")
+                                continue
                             target_days[day_index][slot_index]["tags"] = last_tag["tags"]
 
     @staticmethod
@@ -177,6 +206,20 @@ class SlotReader:
                         smoothed["week_overrides"][date_key],
                         network_name,
                         where=f"in week_overrides '{date_key}' ",
+                    )
+
+        # a date override is a single day - "continued" only looks at earlier hours in the same override
+        date_overrides = conf.get("date_overrides", {})
+        if isinstance(date_overrides, dict):
+            for date_key, day_slots in date_overrides.items():
+                if isinstance(day_slots, dict):
+                    SlotReader._smooth_week(
+                        {date_key: day_slots},
+                        {date_key: smoothed["date_overrides"][date_key]},
+                        network_name,
+                        where="in date_overrides ",
+                        days=[date_key],
+                        strict=False,
                     )
 
         return smoothed

@@ -106,7 +106,8 @@ need a different Python/glibc version.
 `QtWebEngine` (Chromium) is intentionally **not** included — it's an enormous build
 and only the optional `web` channel type uses it. FieldStation42 already degrades
 gracefully when it's absent (`WEB_RENDER_AVAILABLE = False`), so the player and all
-other channel types are unaffected.
+other channel types are unaffected. The menu's *Open web portal* falls back to
+opening the console in a browser.
 
 ## Notes / caveats
 

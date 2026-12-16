@@ -49,6 +49,16 @@ against a modified Qt.
 The folder build also starts instantly, because it does not re-extract a
 payload on every launch. It is the better choice for anything you run often.
 
+## Web console assets
+
+Served from `fs42/fs42_server/static/vendor/` so the console works offline and
+inside the in-window portal. Each folder carries its upstream licence file.
+
+| Package | Version | Licence |
+|---|---|---|
+| [Pure.css](https://purecss.io/) | 3.0.0 | BSD-3-Clause (Yahoo) |
+| [Monaco Editor](https://github.com/microsoft/monaco-editor) | 0.44.0 | MIT (Microsoft) |
+
 ## UPX
 
 Bundled binaries are not compressed with UPX. Compression would break Qt's

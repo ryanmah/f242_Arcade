@@ -11,9 +11,10 @@ Two artifacts per platform:
 * onedir  - a folder build that starts instantly, and keeps Qt's shared
   libraries individually replaceable, which is what LGPL v3 asks for.
 
-QtWebEngine is deliberately excluded.  It is roughly 400MB, about 70% of an
-all-in build, and only web-source channels need it; it ships as a separate
-add-on that unpacks into the user's data directory (see cli._prepare_environment).
+QtWebEngine (Chromium) is bundled for the web portal, which opens the web
+console inside the TV window (fs42/menu/portal.py), and web-source channels.
+Only QtWebEngineCore/Widgets and the Qt libraries they link are kept; the QML
+and Quick add-ons, other locales and the devtools resources are pruned.
 """
 
 import os
@@ -61,12 +62,15 @@ datas = [
     (str(ROOT / "fs42" / "fs42_server" / "static"), "fs42/fs42_server/static"),
     # Station config schema, validated at load time.
     (str(ROOT / "fs42" / "station_config_schema.json"), "fs42"),
+    (str(ROOT / "fs42" / "main_config_schema.json"), "fs42"),
     # Textual stylesheets, resolved relative to their defining module.
     (str(ROOT / "fs42" / "ux"), "fs42/ux"),
     # The VCR font the on-screen menu is drawn with.
     (str(ROOT / "fs42" / "menu" / "fonts"), "fs42/menu/fonts"),
+    # mpv script forwarding clicks and typing to the web portal in Game Mode.
+    (str(ROOT / "fs42" / "menu" / "portal_input.lua"), "fs42/menu"),
     # Seeded into the user's data directory on first run.
-    (str(ROOT / "confs" / "examples"), "confs/examples"),
+    (str(ROOT / "docs" / "examples"), "docs/examples"),
     (str(ROOT / "osd"), "osd"),
     (str(PACKAGING / "licenses"), "licenses"),
     # Icon for the graphical installer / uninstaller wizard.
@@ -124,6 +128,21 @@ if PLATFORM.startswith("linux"):
         binaries.append((_lib, "."))
         print(f"[fs42] bundling {os.path.basename(_lib)} for tkinter")
 
+# Chromium initialises NSS at start-up, and NSS dlopens its crypto module
+# from beside libnss3 - which PyInstaller bundles, so the module must come too.
+if PLATFORM.startswith("linux"):
+    for _dir in ("/usr/lib/x86_64-linux-gnu/nss", "/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"):
+        _found = [os.path.join(_dir, n) for n in ("libsoftokn3.so", "libfreeblpriv3.so", "libfreebl3.so")
+                  if os.path.exists(os.path.join(_dir, n))]
+        if _found:
+            for _lib in _found:
+                binaries.append((_lib, "."))
+                _chk = _lib[:-3] + ".chk"
+                if os.path.exists(_chk):
+                    datas.append((_chk, "."))
+            print(f"[fs42] bundling NSS modules from {_dir}")
+            break
+
 # imageio-ffmpeg ships its own ~75MB ffmpeg for moviepy.  Only bundle it when
 # we are not already shipping one.
 if not HAVE_VENDORED_FFMPEG:
@@ -162,6 +181,9 @@ hiddenimports = [
     "fs42.effects_overlay",
     "fs42.picture",
     "fs42.menu.effects",
+    "fs42.menu.portal",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
     "fs42.live_schedule_agent",
     "field_player",
     "station_42",
@@ -180,9 +202,7 @@ excludes = [
     # The GLFW on-screen display is gone.
     "glfw",
     "OpenGL",
-    # QtWebEngine ships as a separate add-on - see the module docstring.
-    "PySide6.QtWebEngineCore",
-    "PySide6.QtWebEngineWidgets",
+    # QML flavour of QtWebEngine; the portal uses the widgets one.
     "PySide6.QtWebEngineQuick",
     # Qt modules nothing here uses; worth ~100MB on their own.
     "PySide6.Qt3DAnimation",
@@ -232,7 +252,7 @@ a = Analysis(
 # pyside6, none of these exist and this is a no-op.
 
 _QT_LIBRARY_PREFIXES = (
-    "libQt6WebEngine", "Qt6WebEngine",
+    "libQt6WebEngineQuick", "Qt6WebEngineQuick",
     "libQt63D", "Qt63D",
     "libQt6Quick3D", "Qt6Quick3D",
     "libQt6Charts", "Qt6Charts",
@@ -245,9 +265,9 @@ _QT_LIBRARY_PREFIXES = (
     "libQt6Nfc", "Qt6Nfc",
     "libQt6Sensors", "Qt6Sensors",
     "libQt6WebSockets", "Qt6WebSockets",
-    "libQt6WebChannel", "Qt6WebChannel",
     # QML / Quick and friends: nothing here is QML-based (the menu and the
     # overlays are plain QtWidgets); together they are ~70MB on Windows.
+    # QtWebEngine links a few of them; _QT_KEEP below spares those.
     "libQt6Quick", "Qt6Quick", "QtQuick",
     "libQt6Qml", "Qt6Qml", "QtQml",
     "libQt6Labs", "Qt6Labs",
@@ -267,11 +287,21 @@ _QT_LIBRARY_PREFIXES = (
     "libQt6Quick3D", "Qt6Quick3D", "QtQuick3D",
 )
 
+# Linked by QtWebEngineCore / QtWebEngineWidgets, so kept despite the prefixes
+# above.
+_QT_KEEP = {
+    "Qt6Quick", "Qt6QuickWidgets", "Qt6Qml", "Qt6QmlModels", "Qt6QmlMeta", "Qt6QmlWorkerScript",
+    "Qt6Positioning", "Qt6WebChannel", "Qt6OpenGL", "Qt6PrintSupport",
+}
+
+
+def _qt_lib_name(filename):
+    name = filename[3:] if filename.startswith("lib") else filename
+    return name.split(".")[0]
+
+
 _QT_DATA_MARKERS = (
-    "QtWebEngine",
-    "qtwebengine",
-    "QtWebEngineProcess",
-    "Qt/resources",
+    "qtwebengine_devtools_resources",
     "Qt/translations",
     "Qt/qml",
     # Windows wheels lay PySide6 out flat (PySide6/qml, PySide6/translations).
@@ -286,11 +316,16 @@ _QT_DATA_MARKERS = (
 
 def _drop_binary(item):
     name = os.path.basename(item[0])
-    return name.startswith(_QT_LIBRARY_PREFIXES) or "QtWebEngineProcess" in item[0]
+    if _qt_lib_name(name) in _QT_KEEP:
+        return False
+    return name.startswith(_QT_LIBRARY_PREFIXES)
 
 
 def _drop_data(item):
     destination = item[0].replace("\\", "/")
+    if "qtwebengine_locales/" in destination:
+        # Chromium needs one locale pack; English is the fallback for all.
+        return not destination.endswith("/en-US.pak")
     return any(marker in destination for marker in _QT_DATA_MARKERS)
 
 

@@ -15,6 +15,10 @@ VIDEO_EXTENSIONS = {'.mp4', '.mov', '.webm', '.avi', '.mkv', '.m4v'}
 
 GUIDE_VIDEOS_DIR = str(paths.runtime('guide_videos'))
 
+# Upstream resolves relative paths against the checkout; here that is the
+# data folder (confs/, catalog/, runtime/ live there).
+PROJECT_ROOT = os.path.realpath(str(paths.data()))
+
 
 def _contained_by(candidate, root):
     """True when candidate is root or lives beneath it.
@@ -48,9 +52,9 @@ def safe_resolve(relative_path):
         resolved = os.path.realpath(raw)
     else:
         clean = raw.lstrip('/').lstrip('\\')
-        resolved = os.path.realpath(os.path.join(str(paths.data()), clean))
+        resolved = os.path.realpath(os.path.join(PROJECT_ROOT, clean))
 
-    for root in paths.sandbox_roots():
+    for root in [os.path.realpath(PROJECT_ROOT), *paths.sandbox_roots()]:
         if _contained_by(resolved, root):
             return resolved
 
@@ -88,6 +92,33 @@ async def list_media(path: str, type: str = "audio"):
     return {"path": path, "files": urls}
 
 
+def lexical_resolve(path):
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    joined = os.path.normpath(os.path.join(PROJECT_ROOT, path))
+    if not _contained_by(joined, PROJECT_ROOT):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid path")
+    return joined
+
+
+@router.get("/folders")
+async def list_folders(path: str):
+    resolved = lexical_resolve(path)
+
+    if not os.path.isdir(resolved):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"directory not found: {path}")
+
+    try:
+        folders = sorted(
+            entry for entry in os.listdir(resolved)
+            if os.path.isdir(os.path.join(resolved, entry)) and not entry.startswith('.')
+        )
+    except PermissionError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="permission denied")
+
+    return {"path": path, "folders": folders}
+
+
 @router.get("/file")
 async def serve_file(path: str):
     resolved = safe_resolve(path)
@@ -116,6 +147,12 @@ async def serve_json(path: str):
 
     if os.path.splitext(resolved)[1].lower() != '.json':
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="unsupported file type")
+
+    # holds the api key and other secrets
+    secrets = {os.path.normcase(os.path.realpath(str(paths.confs('main_config.json')))),
+               os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, 'confs', 'main_config.json')))}
+    if os.path.normcase(os.path.realpath(resolved)) in secrets:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="main_config.json is not served")
 
     return FileResponse(resolved, media_type="application/json")
 

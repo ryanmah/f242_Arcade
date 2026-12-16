@@ -62,7 +62,6 @@ wherever they already are.
 | Install it (Linux, Steam Deck) | `FieldStation42-<version>-linux-x64-installer.run` |
 | A single file to try, nothing installed | `FieldStation42-<version>-windows-x64.exe` / `...-linux-x64` |
 | A folder to unpack yourself | the `.zip` / `.tar.gz` folder build |
-| Web-source channels | additionally the `webengine` add-on |
 | To see errors on Windows | `-debug.exe`, which keeps a console open |
 
 Everything is included — mpv, ffmpeg, Python, Qt. There is nothing else to
@@ -142,8 +141,14 @@ gamepad) to manage channels without leaving the TV:
   with bars, fill by cropping the edges, or stretch; and a zoom from 50% to
   200%, previewed live when you are on that channel), delete it
 - **Rebuild all catalogs** / **Add a month to all schedules**
-- **Open web portal** — opens the web console in your browser and gets out
-  of its way
+- **Open web portal** — opens the web console right in the TV window, over
+  the video (in Game Mode too). Use it with the mouse, the touchscreen, a
+  trackpad or the keyboard (on a Deck, Steam+X brings up the on-screen
+  keyboard). *Back to TV*, Escape, or B on a controller returns to the
+  channel. With a controller, ▲▼ scroll, ◄ ► move between fields and A
+  clicks. On a desktop, *Open in browser* hands the page to your browser
+  instead; set `"web_portal": "browser"` in `main_config.json` to always do
+  that
 - **Remote Controls** — set up controllers, each with its own button layout.
   *Add a controller*, press any button on it so FieldStation42 knows which
   one you mean, then pick a function and press the button you want for it
@@ -176,9 +181,12 @@ Enter) sets, ◄ (or Escape/Backspace) ends. The keys work whether the video win
 the menu has focus. The phone remote gets a D-pad for the same thing, and
 mirrors what the menu is showing.
 
-Anything the menu doesn't cover is in the web console; *Open web portal*
-takes you there, and the address on that row works from any device on your
-network.
+Anything the menu doesn't cover is in the web console - including the
+**visual station editor** (Stations > Edit Config > Visual): fill in a
+channel's folders, then click an hour of the day to pick what plays, with
+day templates for weekdays, weekends and special dates. *Open web portal*
+takes you there, and the same console works from any device on your
+network at `http://<this machine>:4242`.
 
 If the menu ever fails to appear on top of the video (a window-manager quirk),
 set `"menu_drop_fullscreen": true` in `main_config.json` and mpv will step out
@@ -248,7 +256,7 @@ both platforms on every push and attaches it to releases on `v*` tags.
 
 ## Data folder on another drive
 
-**Settings** in the web console (`http://localhost:4242/static/settings.html`)
+**Settings** in the web console (`http://localhost:4242/static/app_settings.html`)
 lets you point FieldStation42 at a different data folder — for example an
 external drive that already holds a `confs/` and `catalog/` from another
 machine. Type the path, **Check** shows what is there, **Use this folder**

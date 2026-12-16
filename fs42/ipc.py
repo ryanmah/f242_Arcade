@@ -71,6 +71,10 @@ KEY_MENU_SURFACE = "menu_surface"
 # Windows it may; the player in the background may not.
 KEY_VIDEO_PID = "video_pid"
 KEY_MENU_FRAME = "menu_frame"
+# True while the menu shows the web portal inside mpv: the player's
+# portal_input.lua then forwards mouse, touch and typing from mpv's window as
+# {"raw": {...}} on TOPIC_MENU_INPUT (see fs42.menu.portal.inject).
+KEY_PORTAL_INPUT = "portal_input"
 
 _local = threading.local()
 _db_path_override = None

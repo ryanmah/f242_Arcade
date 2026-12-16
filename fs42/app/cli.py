@@ -63,8 +63,7 @@ def _prepare_environment():
         if ffmpeg.exists():
             os.environ.setdefault("IMAGEIO_FFMPEG_EXE", str(ffmpeg))
 
-    # Optional add-on packages (QtWebEngine ships separately to keep the base
-    # executable an order of magnitude smaller).
+    # Optional add-on packages unpacked into the data folder's plugins/.
     plugins = paths.data("plugins")
     if plugins.is_dir():
         for entry in sorted(plugins.iterdir()):

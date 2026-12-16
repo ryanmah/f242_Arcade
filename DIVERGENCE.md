@@ -1,7 +1,9 @@
 # How this fork differs from upstream
 
 Fork of [shane-mason/FieldStation42](https://github.com/shane-mason/FieldStation42),
-branched from `143f0bf` (which is upstream `3e13bc8` plus seven local commits).
+branched from `143f0bf` (which is upstream `3e13bc8` plus seven local commits),
+and last merged with upstream `7941843` (December 2026: visual station editor,
+Manage page, `main_config` editor, API keys, live schedule agent).
 Goal: one executable, containing the player, on-screen display, web console and
 phone remote, that runs on both Windows and Linux with nothing else to install.
 
@@ -23,12 +25,16 @@ upstream files are one-line substitutions wherever possible.
 | `fs42/osd/config.py`, `fs42/osd/logo_selector.py` | The configuration models and logo-selection logic, extracted from the GLFW implementation. |
 | `fs42/fs42_server/overlay_static.py` | Serves bundled and user-supplied web assets from one mount. |
 | `fs42/menu/` | The on-screen channel menu (Escape): a Qt window in its own process, driven by keyboard, the phone remote's D-pad, or a gamepad, all through the state bus. Drawn as a VCR on-screen display with the bundled VCR OSD Mono font (`fs42/menu/fonts/`). Includes the *Add input* controller-mapping page and *Open web portal* / *Close FieldStation42* entries. |
+| `fs42/menu/portal.py`, `fs42/menu/portal_input.lua` | *Open web portal* shows the web console inside the TV window (QtWebEngine). In Game Mode it is drawn into mpv like the menu, and the Lua script forwards mouse, touch and typing from mpv's window. |
 | `fs42/build_jobs.py` | Catalog/schedule jobs shared by the web console's build endpoints and the menu. |
 | `packaging/menu_e2e.py` | Drives the menu over HTTP against a live player and checks what the player did. |
 | `packaging/` | PyInstaller spec, runtime hook, binary fetcher, smoke tests. |
 | `packaging/windows/FieldStation42.iss` | Inno Setup script: per-user installer, Start Menu entries, optional autostart and firewall rule, data-preserving uninstall. |
 | `fs42/app/setup_wizard.py` | Qt install/uninstall wizard (`FieldStation42 install` / `uninstall`) that the `.run` starts from its own payload, so the Linux installer has a GUI without depending on anything from the host; it drives `install.sh` / `uninstall.sh` underneath. |
 | `packaging/linux/` | Self-extracting `.run` installer for Linux and SteamOS: home-directory install, `.desktop` entry, autostart, gamepad-on and Steam library entry on a Deck (`steam_shortcut.py` edits `shortcuts.vdf`), uninstaller. |
+
+| `fs42/fs42_server/static/app_settings.html` | The desktop app's own settings (data folder, updates, logs, restart). Upstream's `settings.html` is now its `main_config` editor and is linked from here as *All settings*. |
+| `fs42/fs42_server/static/vendor/` | Pure.css and Monaco served locally instead of from unpkg/jsDelivr, so the console (and the station editor's JSON tab) works offline. |
 
 ## Removed
 
@@ -127,3 +133,22 @@ These are upstream bugs found while porting, worth reporting back:
   `jsonschema`, `requests` and `mutagen` — all imported by the code. CI
   installed from the `.txt`, so it tested a different dependency set than
   users got.
+
+## Notes from the December 2026 upstream merge
+
+- **Player commands.** Upstream's endpoints fail with 503 when the API has no
+  in-process queue. Here the API is its own process, so commands fall back to
+  the state bus; 503 is returned only when the bus is unavailable too.
+- **Manage page.** Restart and stop go through the supervisor
+  (`FS42_SUPERVISED=1`) instead of systemd. Git update is disabled in the
+  installed app; *Settings > Updates* replaces it.
+- **API keys.** When no `api_key` is set, requests from the same machine are
+  treated as the local console, so the Manage page works out of the box.
+- **Relative paths** in station configs (content folders, break-in videos) are
+  relative to the data folder, not to a checkout.
+- **History.** The merge reached GitHub as an ordinary commit (synced into
+  a clone and committed from GitHub Desktop), so git does not know upstream
+  `7941843` is already in. Before the next upstream merge, tell it:
+  `git replace --graft <that commit> <its parent> 7941843`.
+- **Config schema.** `main_config_schema.json` also documents the fork's keys
+  (`mpv_path`, `gamepad`, `menu_render`, `intro_video`, ...).

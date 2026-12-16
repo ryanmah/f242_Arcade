@@ -5,12 +5,14 @@ import time
 import datetime
 import json
 import logging
+import os
+import shelve
 
 from fs42 import ipc
 from fs42 import paths
 from fs42 import platform_compat
 from fs42.liquid_manager import LiquidManager
-from fs42.station_manager import StationManager
+from fs42.station_manager import StationManager, StationConfigError
 from fs42.timings import MIN_1, DAYS
 from fs42.station_player import (
     StationPlayer,
@@ -25,17 +27,16 @@ from fs42.reception import (
     none_change_effect,
 )
 from fs42.live_schedule_agent import LiveScheduleAgent
+from fs42.command_executor import execute_command
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s:%(name)s:%(message)s", level=logging.INFO
 )
 
 
-try:
-    from fs42.overlay.ticker import run_ticker
-except ModuleNotFoundError:
-    logging.getLogger("FieldPlayer").warning("Error importing ticker - using the ticker will cause an error.")
-
+STATE_FILE = "runtime/player_state.json"
+# pre-JSON state file - read once to migrate, then left in place so a git rollback still works
+LEGACY_STATE_SHELVE = "runtime/player_state.bin"
 api_commands_queue: multiprocessing.Queue = None
 _exit_requested = False
 
@@ -59,7 +60,9 @@ def _handle_player_command(q_message):
         case "exit":
             return PlayerOutcome(PlayerState.EXIT_COMMAND)
         case "reload_data":
-            LiquidManager().reload_schedules()
+            # Play points are read straight from the database now; nothing to
+            # reload in the player.
+            pass
         case "guide":
             try:
                 c_number = StationManager().guide_config["channel_number"]
@@ -68,14 +71,29 @@ def _handle_player_command(q_message):
             except TypeError:
                 logging.getLogger("InputCheck").warning("Guide channel not configured")
         case "ticker":
+            if StationManager().server_conf.get("headless"):
+                return None
             message = q_message.get("message", None)
             header = q_message.get("header", None)
             style = q_message.get("style", None)
             iterations = q_message.get("iterations", None)
-            run_ticker(message, header, style, iterations)
+            try:
+                # imported here because PySide6 is slow to load
+                from fs42.overlay.ticker import run_ticker
+            except ModuleNotFoundError:
+                logging.getLogger("FieldPlayer").warning("Error importing ticker - is PySide6 installed?")
+            else:
+                run_ticker(message, header, style, iterations)
         case "play_file":
             file_path = q_message.get("file_path", None)
             return PlayerOutcome(PlayerState.PLAY_FILE, file_path)
+        case "break_in":
+            return PlayerOutcome(PlayerState.BREAK_IN, q_message.get("file_path"))
+        case "parental_digit":
+            digit = str(q_message.get("digit", ""))
+            return PlayerOutcome(PlayerState.SUCCESS, f"parental_digit:{digit}")
+        case "parental_clear":
+            return PlayerOutcome(PlayerState.SUCCESS, "parental_clear")
         case "web_key":
             key = q_message.get("key", "")
             return PlayerOutcome(PlayerState.SUCCESS, f"web_key:{key}")
@@ -108,6 +126,42 @@ def _handle_player_command(q_message):
                     json.dumps({"command": "direct", "channel": channel}),
                 )
     return None
+
+
+
+def _read_legacy_channel_index():
+    _l = logging.getLogger("PlayerState")
+    try:
+        with shelve.open(LEGACY_STATE_SHELVE, flag="r") as s:
+            channel_index = s.get("channel_index", 0)
+        _l.info(f"Migrated saved channel from {LEGACY_STATE_SHELVE} to {STATE_FILE}")
+        return channel_index
+    except Exception as e:
+        _l.warning(f"Could not read old player state {LEGACY_STATE_SHELVE} ({e}) - starting on the first channel")
+        return 0
+
+
+def load_channel_index():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE) as f:
+                channel_index = json.load(f).get("channel_index", 0)
+        except Exception as e:
+            logging.getLogger("PlayerState").warning(f"Could not read {STATE_FILE} ({e}) - starting on the first channel")
+            channel_index = 0
+    elif os.path.exists(LEGACY_STATE_SHELVE):
+        channel_index = _read_legacy_channel_index()
+        save_channel_index(channel_index)
+    else:
+        channel_index = 0
+    return channel_index if isinstance(channel_index, int) else 0
+
+
+def save_channel_index(channel_index):
+    tmp_path = STATE_FILE + ".tmp"
+    with open(tmp_path, "w") as f:
+        json.dump({"channel_index": channel_index}, f)
+    os.replace(tmp_path, STATE_FILE)
 
 
 def input_check():
@@ -187,20 +241,27 @@ def _wait_for_first_channel(player, manager, logger):
         # Channel changes and tunes mean nothing yet; keep waiting.
 
 
+def standby_image_for(channel_conf):
+    return channel_conf.get(
+        "standby_image", StationManager().server_conf.get("standby_image", str(paths.runtime("standby.png")))
+    )
+
+
+def wait_for_input(seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        new_state = input_check()
+        if new_state is not None:
+            return new_state
+        time.sleep(0.05)
+    return None
+
+
 def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=None):
     manager = StationManager()
     reception = ReceptionStatus()
     logger = logging.getLogger("MainLoop")
     logger.info("Starting main loop")
-
-    # set up the live schedule agent if configured
-    schedule_agent = None
-    agent_conf = manager.server_conf.get("schedule_agent")
-    if agent_conf and schedule_lock:
-        schedule_agent = LiveScheduleAgent(agent_conf, schedule_lock)
-        logger.info("Live schedule agent is active")
-    else:
-        logger.info("Live schedule agent is not configured")
 
     # A fresh install has no channels.  Upstream exits here (and under the
     # supervisor that meant a window flashing every few seconds); instead,
@@ -232,6 +293,10 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
     player = StationPlayer(first_station, input_check)
     if schedule_lock:
         player.schedule_lock = schedule_lock
+    # Upstream's schedule agent: its own process, building whatever a
+    # channel needs in the background (and topping schedules up).
+    schedule_agent = LiveScheduleAgent(manager.server_conf.get("schedule_agent"))
+    player.on_play_point = schedule_agent.first_play
     player.attach_osd()
     reception.degrade()
     player.update_filters()
@@ -242,6 +307,10 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
 
     def graceful_exit(reason="signal"):
         logger.critical("Shutting down (%s)...", reason)
+        try:
+            schedule_agent.stop()
+        except Exception:
+            pass
         player.shutdown()
 
         update_status_socket("stopped", "", -1)
@@ -285,12 +354,13 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
         player_state = intro_outcome
         skip_play = True
     stuck_timer = 0
+    waiting_for_schedule = None
 
     while True:
-        if schedule_agent:
-            schedule_agent.tick()
-
         logger.info(f"Playing station: {channel_conf['network_name']}")
+
+        if channel_conf["network_type"] in manager.no_schedule:
+            schedule_agent.first_play()
 
         if channel_conf["network_type"] == "guide" and not skip_play:
             logger.info("Starting the guide channel")
@@ -298,6 +368,10 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
         elif channel_conf["network_type"] == "web" and not skip_play:
             logger.info("Starting the web channel")
             player_state = player.show_web(channel_conf)
+        elif channel_conf["network_type"] == "executable" and not skip_play:
+            logger.info("Starting an executable channel")
+            player.stop_player()
+            player_state =  execute_command(channel_conf, input_check)
         elif not skip_play:
             now = datetime.datetime.now()
 
@@ -318,8 +392,14 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
         # reset skip
         skip_play = False
 
+        if player_state.status != PlayerState.NO_SCHEDULE:
+            waiting_for_schedule = None
+
         if player_state.status == PlayerState.CHANNEL_CHANGE:
             stuck_timer = 0
+            player.parental_unlocked_network = None
+            # Close any lingering pop-up overlay
+            player._close_now_playing()
             # Cache stations to prevent race conditions during reload
             station_cache = manager.stations
             stations_len = len(station_cache)
@@ -388,6 +468,12 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
             # long_change_effect(player, reception)
             transition_fn(player, reception)
 
+        elif player_state.status == PlayerState.PARENTAL_CONTROLS:
+            stuck_timer = 0
+            player_state = player.prompt_parental_controls(channel_conf)
+            if player_state.status != PlayerState.SUCCESS:
+                skip_play = True
+
         elif player_state.status == PlayerState.PLAY_FILE:
             print("Got playfile!", player_state.payload )
             skip_play = True
@@ -421,14 +507,34 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
             player.station_config = channel_conf
             if new_index is None:
                 transition_fn(player, reception)
+        elif player_state.status == PlayerState.BREAK_IN:
+            skip_play = True
+            player_state = player.play_break_in(player_state.payload)
+
+        elif player_state.status == PlayerState.NO_SCHEDULE:
+            stuck_timer = 0
+            network_name = channel_conf["network_name"]
+            if waiting_for_schedule != network_name:
+                waiting_for_schedule = network_name
+                logger.warning(f"Nothing scheduled on {network_name} - waiting for the schedule agent to build it")
+                player.play_file(standby_image_for(channel_conf))
+                update_status_socket("stuck", network_name, channel_conf["channel_number"], "Building schedule")
+            schedule_agent.request_build(network_name)
+
+            new_state = wait_for_input(1)
+            if new_state is not None and player.handle_runtime_command_outcome(new_state):
+                new_state = None      # the menu, volume etc.: handled, keep waiting
+            player.tick_osd()
+            if new_state is not None:
+                player_state = new_state
+                skip_play = True
 
         elif player_state.status == PlayerState.FAILED:
             stuck_timer += 1
 
             # only put it up once after 2 seconds of being stuck
             if stuck_timer == 2:
-                stand_by = channel_conf.get("standby_image", StationManager().server_conf.get("standby_image", str(paths.runtime("standby.png"))))
-                player.play_file(stand_by)
+                player.play_file(standby_image_for(channel_conf))
             current_title_on_stuck = player.get_current_path()
             update_status_socket(
                 "stuck",
@@ -444,6 +550,9 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
 
             # check for channel change so it doesn't stay stuck on a broken channel
             new_state = input_check()
+            if new_state is not None and player.handle_runtime_command_outcome(new_state):
+                new_state = None
+            player.tick_osd()
             if new_state is not None:
                 player_state = new_state
                 # set skip play so outcome isn't overwritten

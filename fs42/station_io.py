@@ -13,6 +13,14 @@ from fs42 import schedule_hint
 from fs42 import timings
 
 
+MAIN_CONFIG_SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_config_schema.json")
+
+MAIN_CONFIG_PATTERN_MESSAGES = {
+    "api_key": "can't be blank",
+    "parental_controls_pin": "must be exactly four digits",
+}
+
+
 class StationIO:
     """
     StationIO handles all file I/O operations for station configurations.
@@ -58,8 +66,8 @@ class StationIO:
     ]
 
     # Network types that don't have catalogs or schedules
-    NO_CATALOG = {"guide", "streaming", "web"}
-    NO_SCHEDULE = {"guide", "streaming", "web"}
+    NO_CATALOG = {"guide", "streaming", "web", "executable"}
+    NO_SCHEDULE = {"guide", "streaming", "web", "executable"}
 
     def __init__(self):
         self._l = logging.getLogger("STATIONIO")
@@ -138,16 +146,7 @@ class StationIO:
         return station_configs
 
     def read_raw_station_config(self, network_name):
-        """
-        Read a station configuration file without any processing or normalization.
-        Returns the raw JSON data exactly as it appears on disk.
 
-        Args:
-            network_name: The network name to look up
-
-        Returns:
-            tuple: (success: bool, data: dict or None, error_message: str or None)
-        """
         file_path = self.find_config_by_network_name(network_name)
 
         if file_path is None:
@@ -163,13 +162,7 @@ class StationIO:
             return False, None, f"Failed to read configuration: {str(e)}"
 
     def list_raw_station_configs(self):
-        """
-        List all station configurations without processing or normalization.
-        Returns raw JSON data exactly as it appears on disk.
 
-        Returns:
-            list: List of raw station configuration dictionaries
-        """
         cfiles = glob.glob(f"{self.confs_dir}*.json")
         raw_configs = []
 
@@ -323,6 +316,15 @@ class StationIO:
                 else:
                     raise Exception(f"No meta_hints tag specified in {filename}")
 
+
+                allowed = set(schedule_hint.META_HINT_KEYS) | {"tags", "exclusive"}
+                unknown = set(hint.keys()) - allowed
+                if unknown:
+                    raise Exception(
+                        f"Unknown meta_hints field(s) {sorted(unknown)} in {filename} - "
+                        f"expected one of: {', '.join(sorted(allowed))}"
+                    )
+
         # Add metadata flags
         station_conf["_has_catalog"] = station_conf["network_type"] not in StationIO.NO_CATALOG
         station_conf["_has_schedule"] = station_conf["network_type"] not in StationIO.NO_SCHEDULE
@@ -363,7 +365,11 @@ class StationIO:
 
             # Convert minutes to seconds and apply fill ratio
             target_seconds = (requested_duration * timings.MIN_1) * fill_target
-            clip_dict[clip_tag] = {"tags": clip_tag, "duration": target_seconds}
+            clip_dict[clip_tag] = {
+                "tags": clip_tag,
+                "duration": target_seconds,
+                "total_duration": requested_duration * timings.MIN_1,
+            }
             if start_clip:
                 clip_dict[clip_tag]["start_clip"] = start_clip
                 clip_dict[clip_tag]["end_clip"] = end_clip
@@ -371,9 +377,9 @@ class StationIO:
         return clip_dict
 
     def load_and_process_all_stations(self):
-
         raw_configs = self.load_all_station_configs()
         processed_stations = []
+        skipped = []
 
         for config_data in raw_configs:
             fname = config_data['filename']
@@ -384,13 +390,18 @@ class StationIO:
                 if processed_conf:
                     processed_stations.append(processed_conf)
             except Exception as e:
+                network_name = config.get("station_conf", {}).get("network_name")
                 self._l.error("*" * 60)
-                self._l.error(f"Error loading station configuration: {fname}")
-                self._l.exception(e)
+                self._l.error(f"Skipping station configuration: {fname}")
+                self._l.error(f"Station will not be live until this is fixed: {e}")
                 self._l.error("*" * 60)
-                raise
+                skipped.append({
+                    "filename": fname,
+                    "network_name": network_name,
+                    "error": str(e),
+                })
 
-        return processed_stations
+        return processed_stations, skipped
 
     def validate_station_config(self, config_data):
 
@@ -446,7 +457,63 @@ class StationIO:
             return False, errors
         return True, []
 
-    def save_station_config(self, network_name, config_data, existing_stations, is_update=False):
+    def load_main_config_schema(self):
+        with open(MAIN_CONFIG_SCHEMA_PATH) as f:
+            return json.load(f)
+
+    def unknown_main_config_keys(self, conf):
+        import difflib
+
+        if not isinstance(conf, dict):
+            return []
+        known = list(self.load_main_config_schema()["properties"])
+        unknown = []
+        for key in conf:
+            if key not in known:
+                matches = difflib.get_close_matches(key, known, n=1)
+                unknown.append({"key": key, "suggestion": matches[0] if matches else None})
+        return unknown
+
+    def validate_main_config(self, conf):
+        import jsonschema
+        from fs42.station_manager import DEFAULT_DAY_PARTS
+
+        validator = jsonschema.Draft7Validator(self.load_main_config_schema())
+        errors = sorted(validator.iter_errors(conf), key=lambda e: [str(p) for p in e.path])
+        if errors:
+            error = errors[0]
+            path = ".".join(str(p) for p in error.path)
+            message = error.message
+            if error.validator in ("pattern", "minLength") and path in MAIN_CONFIG_PATTERN_MESSAGES:
+                message = MAIN_CONFIG_PATTERN_MESSAGES[path]
+            return False, f"{path}: {message}" if path else message
+
+        for i, pattern_config in enumerate(conf.get("title_patterns", [])):
+            try:
+                re.compile(pattern_config["pattern"])
+            except re.error as e:
+                return False, f"title_patterns.{i}.pattern: not a valid regular expression ({e})"
+
+        for i, word in enumerate(conf.get("title_uppercase_words", [])):
+            if re.search(r"[\s._-]", word):
+                return False, (f"title_uppercase_words.{i}: '{word}' must be a single word "
+                               "without spaces, dots, dashes or underscores")
+
+        holidays = conf.get("custom_holidays", {})
+        for name, date in holidays.items():
+            if not (schedule_hint.CustomHolidayHint.fixed_pattern.match(date)
+                    or schedule_hint.CustomHolidayHint.ordinal_pattern.match(date)):
+                return False, (f"custom_holidays.{name}: '{date}' isn't a date FieldStation42 understands. "
+                               "Use a month and day like 'December 25' or a rule like '4th thursday november'.")
+
+        try:
+            schedule_hint.validate_custom_holiday_names(holidays, conf.get("day_parts", DEFAULT_DAY_PARTS).keys())
+        except ValueError as e:
+            return False, f"custom_holidays: {e}"
+
+        return True, None
+
+    def save_station_config(self, network_name, config_data, is_update=False):
 
         # Validate the configuration
         is_valid, errors = self.validate_station_config(config_data)
@@ -462,7 +529,6 @@ class StationIO:
         is_unique, uniqueness_error = self._check_uniqueness(
             station_conf["channel_number"],
             station_conf["network_name"],
-            existing_stations,
             exclude_name=exclude_name
         )
         if not is_unique:
@@ -496,28 +562,14 @@ class StationIO:
 
         return True, "Station configuration saved successfully", file_path
 
-    def remove_station_config(self, network_name, existing_stations):
+    def remove_station_config(self, network_name):
 
-        # Check if station exists
-        station_exists = any(s["network_name"] == network_name for s in existing_stations)
-        if not station_exists:
+        file_path = self.find_config_by_network_name(network_name)
+
+        if file_path is None:
             msg = f"Station '{network_name}' not found"
             self._l.warning(msg)
             return False, msg
-
-        # Get file path
-        file_path = self.get_config_file_path(network_name)
-
-        if not os.path.exists(file_path):
-            # Station exists in memory but file not found - try to find it
-            # This could happen if the file was manually renamed
-            self._l.warning(f"Expected file not found: {file_path}")
-            file_path = self.find_config_by_network_name(network_name)
-
-            if file_path is None:
-                msg = f"Configuration file for '{network_name}' not found"
-                self._l.error(msg)
-                return False, msg
 
         # Delete the file
         success, message = self.delete_station_file(file_path)
@@ -527,22 +579,24 @@ class StationIO:
 
         return True, f"Station '{network_name}' deleted successfully"
 
-    def _check_uniqueness(self, channel_number, network_name, existing_stations, exclude_name=None):
+    def _check_uniqueness(self, channel_number, network_name, exclude_name=None):
+
+        existing_stations = [raw.get("station_conf", {}) for raw in self.list_raw_station_configs()]
 
         # Check channel number uniqueness
         for station in existing_stations:
-            if exclude_name and station["network_name"] == exclude_name:
+            if exclude_name and station.get("network_name") == exclude_name:
                 continue
-            if station["channel_number"] == channel_number:
-                msg = f"Channel number {channel_number} is already used by station '{station['network_name']}'"
+            if station.get("channel_number") == channel_number:
+                msg = f"Channel number {channel_number} is already used by station '{station.get('network_name')}'"
                 self._l.warning(msg)
                 return False, msg
 
         # Check network name uniqueness
         for station in existing_stations:
-            if exclude_name and station["network_name"] == exclude_name:
+            if exclude_name and station.get("network_name") == exclude_name:
                 continue
-            if station["network_name"] == network_name:
+            if station.get("network_name") == network_name:
                 msg = f"Network name '{network_name}' already exists"
                 self._l.warning(msg)
                 return False, msg

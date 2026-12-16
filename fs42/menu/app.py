@@ -79,6 +79,7 @@ def _build_window():
             self.player_timer.timeout.connect(self._check_player)
             self.player_timer.start(PLAYER_POLL_MS)
 
+            self.portal = None
             self.mpv_surface = None
             if surface:
                 # mpv's own CRT shader covers the picture; the menu's animated
@@ -138,7 +139,30 @@ def _build_window():
 
         # ----------------------------------------------------------- input
 
+        def open_portal(self, url):
+            """Replace the menu with the web console (fs42.menu.portal)."""
+            from fs42.menu import portal
+
+            surface = self.mpv_surface is not None
+            self.portal = portal.build(self.geometry(), url, offscreen=surface, on_close=self.close_menu)
+            self.portal.show()
+            if surface:
+                self.mpv_surface.window = self.portal
+                # The player now forwards mouse and typing from mpv's window.
+                ipc.set_state(ipc.KEY_PORTAL_INPUT, True)
+            else:
+                from fs42 import gamescope
+
+                gamescope.mark_overlay(self.portal)
+                self.portal.raise_()
+                self.portal.activateWindow()
+            # Hidden only now, so the video never shows through in between.
+            self.hide()
+
         def dispatch(self, action):
+            if self.portal is not None:
+                self.portal.handle_action(action)
+                return
             if action == Action.MENU.value:
                 self.close_menu()
                 return
@@ -153,10 +177,13 @@ def _build_window():
             event.accept()
 
         def _drain_bus(self):
-            for _ in range(8):
+            for _ in range(64 if self.portal is not None else 8):
                 message = ipc.pop(ipc.TOPIC_MENU_INPUT, "menu")
                 if not message:
                     break
+                if message.get("raw") and self.portal is not None:
+                    self.portal.inject(message["raw"])
+                    continue
                 action = message.get("action")
                 if action:
                     self.dispatch(action)
@@ -246,7 +273,10 @@ class _MpvSurface:
 
         image = QImage(self.width, self.height, QImage.Format_ARGB32_Premultiplied)
         image.fill(0)
-        self.window.render(image, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+        if hasattr(self.window, "render_frame"):
+            self.window.render_frame(image)      # the web portal, with its dropdowns
+        else:
+            self.window.render(image, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
         self.stride = image.bytesPerLine()
         return bytes(image.constBits())
 
@@ -286,9 +316,13 @@ def run_menu_app() -> int:
     """Body of the menu process."""
     import os
 
-    if _surface():
+    surface = _surface()
+    if surface:
         # Nothing of ours appears on screen; mpv shows what we render.
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from fs42.menu import portal
+
+    portal.prepare_environment(offscreen=bool(surface))
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -310,6 +344,7 @@ def run_menu_app() -> int:
     finally:
         if window.mpv_surface is not None:
             window.mpv_surface.close()
+        ipc.set_state(ipc.KEY_PORTAL_INPUT, False)
         ipc.set_state(ipc.KEY_MENU_OPEN, False)
         ipc.set_state(ipc.KEY_INPUT_CAPTURE, False)
 

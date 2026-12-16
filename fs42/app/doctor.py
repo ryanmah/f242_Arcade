@@ -2,7 +2,7 @@
 
 Run ``FieldStation42 doctor`` when something is wrong.  It reports where the
 data lives, which helper binaries were found, whether the optional GUI pieces
-(the tkinter guide channel, the Qt overlays, the QtWebEngine add-on) are
+(the tkinter guide channel, the Qt overlays, QtWebEngine for the web portal) are
 usable, and whether mpv actually accepts an IPC connection.
 
 It is also the check CI runs against a built executable, because a frozen
@@ -193,14 +193,13 @@ def _check_qt(report):
 
     code, output = _run_probe("qtwebengine")
     if code == 0:
-        report.add(OK, "Web channels (QtWebEngine)")
+        report.add(OK, "Web portal and web channels (QtWebEngine)")
     else:
-        from fs42 import paths
-
         report.add(
             WARN,
-            "Web channels unavailable",
-            f"Install the webengine add-on into {paths.data('plugins')} if you need them",
+            "QtWebEngine unavailable",
+            (_pick_detail(output) or "could not load")
+            + " - the web portal opens in a browser instead, and web channels are off",
         )
 
 
@@ -330,9 +329,32 @@ def _probe_menu() -> int:
 
 
 def _probe_qtwebengine() -> int:
-    import PySide6.QtWebEngineWidgets  # noqa: F401
+    """Load a page off screen: proves Chromium's helper process starts too."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from fs42.menu import portal
 
-    print("QtWebEngine available")
+    portal.prepare_environment(offscreen=True)
+    from PySide6.QtCore import QTimer, QUrl
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+
+    app = QApplication.instance() or QApplication([])
+    view = QWebEngineView()
+    outcome = {}
+
+    def finished(ok):
+        outcome["ok"] = ok
+        app.quit()
+
+    view.loadFinished.connect(finished)
+    view.setUrl(QUrl("data:text/html,<title>fs42</title>ok"))
+    view.show()
+    QTimer.singleShot(30000, app.quit)
+    app.exec()
+    if not outcome.get("ok"):
+        print("QtWebEngine could not load a page")
+        return 1
+    print("QtWebEngine loads pages")
     return 0
 
 

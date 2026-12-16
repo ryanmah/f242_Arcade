@@ -5,6 +5,26 @@ from fs42 import paths
 from fs42.slot_reader import SlotReader
 from fs42.station_io import StationIO
 
+DEFAULT_DAY_PARTS = {
+    "morning": range(6, 10),
+    "daytime": range(10, 18),
+    "prime": range(18, 23),
+    "late": [23, 0, 1, 2],
+    "overnight": range(2, 6),
+}
+
+
+class StationConfigError(Exception):
+    pass
+
+
+def _schedule_error_message(e):
+
+    if isinstance(e, KeyError):
+        return f"No schedule defined for {e.args[0]}" if e.args else "Incomplete schedule"
+    return str(e)
+
+
 class StationManager(object):
     # the borg singleton pattern
     __we_are_all_one = {}
@@ -12,8 +32,8 @@ class StationManager(object):
 
     # public visible - be careful
     stations = []
-    no_catalog = {"guide", "streaming", "web"}
-    no_schedule = {"guide", "streaming", "web"}
+    no_catalog = {"guide", "streaming", "web", "executable"}
+    no_schedule = {"guide", "streaming", "web", "executable"}
 
     # NOTE: This is the borg singleton pattern - __we_are_all_one
     def __new__(cls, *args, **kwargs):
@@ -30,20 +50,16 @@ class StationManager(object):
                 self.server_conf = {
                     "channel_socket": str(paths.runtime("channel.socket")),
                     "status_socket": str(paths.runtime("play_status.socket")),
-                    "day_parts": {
-                        "morning": range(6, 10),
-                        "daytime": range(10, 18),
-                        "prime": range(18, 23),
-                        "late": [23, 0, 1, 2],
-                        "overnight": range(2, 6),
-                    },
+                    "day_parts": dict(DEFAULT_DAY_PARTS),
                     "time_format": "%H:%M",
                     "date_time_format": "%Y-%m-%dT%H:%M:%S",
                     "db_path": str(paths.runtime("fs42_fluid.db")),
                     "start_mpv": True,
+                    "headless": False,
                     "server_host": "0.0.0.0",
                     "server_port": 4242,
                     "title_patterns": [],
+                    "title_uppercase_words": [],
                     "video_seek_timeout": 10,
                     "standby_image": str(paths.runtime("standby.png")),
                     "osd_backend": "auto",
@@ -74,17 +90,17 @@ class StationManager(object):
                     # (see fs42/video_effects.py); set from the menu.
                     "video_effects": {"scanline_opacity": 0.0, "scanline_size": 3,
                                       "noise_opacity": 0.0, "noise_grain": 2},
+                    "follow_static_symlinks": False,
+                    "custom_holidays": {},
                 }
                 self._number_index = {}
                 self._name_index = {}
+                self.skipped_stations = []
                 self.load_main_config()
                 self.load_json_stations()
             self.guide_config = None
             for i in range(len(self.stations)):
                 station = self.stations[i]
-                if station["network_type"] == "standard":
-                    self.stations[i] = SlotReader.smooth_tags(station)
-
                 if station["network_type"] == "guide":
                     self.guide_config = station
                     logging.getLogger().info("Loading and checking guide channel")
@@ -116,6 +132,21 @@ class StationManager(object):
                         self.guide_config = station
                         logging.getLogger().info("Setting web channel as guide channel")
 
+    def reload(self):
+        # re-reads main_config.json and every station; settings the server was started with, like its port, need a restart
+        self._initialized = False
+        self.stations = []
+        self.__init__()
+
+    def local_server_url(self):
+        return f"http://127.0.0.1:{self.server_conf.get('server_port', 4242)}"
+
+    def api_key(self):
+        key = self.server_conf.get("api_key")
+        if isinstance(key, str) and key.strip():
+            return key.strip()
+        return None
+
     def station_by_name(self, name):
         if name in self._name_index:
             return self._name_index[name]
@@ -137,6 +168,18 @@ class StationManager(object):
     def get_day_parts(self):
         return self.server_conf["day_parts"]
 
+    def get_custom_holidays(self):
+        return self.server_conf["custom_holidays"]
+
+    def _validate_custom_holiday_names(self):
+        # imported here rather than at module scope - schedule_hint imports
+        # station_manager, so a top level import would be circular
+        from fs42 import schedule_hint
+
+        schedule_hint.validate_custom_holiday_names(
+            self.server_conf.get("custom_holidays", {}), self.server_conf["day_parts"].keys()
+        )
+
     def load_main_config(self):
         _l = logging.getLogger("STATIONMANAGER")
         d = self.station_io.load_main_config()
@@ -148,6 +191,7 @@ class StationManager(object):
                     "status_socket",
                     "time_format",
                     "start_mpv",
+                    "headless",
                     "db_path",
                     "server_host",
                     "server_port",
@@ -179,7 +223,17 @@ class StationManager(object):
                     "gamescope_gpu_api",
                     "volume",
                     "intro_video",
+                    "follow_static_symlinks",
+                    "parental_controls_pin",
+                    "parental_controls_theme",
+                    "custom_holidays",
+                    "api_key",
+                    "standby_image",
                 ]
+
+                for unknown in self.station_io.unknown_main_config_keys(d):
+                    hint = f" (did you mean '{unknown['suggestion']}'?)" if unknown["suggestion"] else ""
+                    _l.warning(f"main_config.json: unknown setting '{unknown['key']}'{hint}")
 
                 for key in to_check:
                     if key in d:
@@ -221,6 +275,13 @@ class StationManager(object):
                     if custom_patterns:
                         _l.info(f"Loaded {len(custom_patterns)} custom title pattern(s)")
 
+                if "title_uppercase_words" in d:
+                    words = d["title_uppercase_words"]
+                    if isinstance(words, list) and all(isinstance(w, str) for w in words):
+                        self.server_conf["title_uppercase_words"] = words
+                    else:
+                        _l.error("title_uppercase_words must be a list of words - ignoring it")
+
                 if "day_parts" in d:
                     new_parts = {}
                     for key in d["day_parts"]:
@@ -241,7 +302,12 @@ class StationManager(object):
                                 hour += 1
                             new_parts[key] = hours
                     self.server_conf["day_parts"] = new_parts
-                    
+
+                # has to run after day_parts is final, since a holiday can collide
+                # with a custom day part name just as easily as a built-in one
+                self._validate_custom_holiday_names()
+
+
 
                 if "date_time_format" not in d:
                     # check the environment variable or set default then
@@ -253,47 +319,73 @@ class StationManager(object):
                 print(e)
                 _l.exception(e)
                 _l.error(f"Error loading main config overrides from {self.station_io.main_config_path}")
-                sys.exit(-1)
+                raise StationConfigError(
+                    f"Error loading main config overrides from {self.station_io.main_config_path}: {e}"
+                ) from e
         # else: skip, no overrides (title_patterns already initialized to [] in __init__)
 
     def load_json_stations(self):
-        """Load and index all station configurations."""
         _l = logging.getLogger("STATIONMANAGER")
 
         try:
             # Let StationIO do all the heavy lifting
-            station_configs = self.station_io.load_and_process_all_stations()
-
-            # Sort by channel number
-            self.stations = sorted(station_configs, key=lambda station: station["channel_number"])
-
-            # Build indexes
-            self._build_indexes()
-            self._confs_signature = self.confs_signature()
-
+            station_configs, skipped = self.station_io.load_and_process_all_stations()
         except Exception as e:
             _l.error("*" * 60)
             _l.error("Error loading station configurations")
             _l.exception(e)
             _l.error("*" * 60)
-            sys.exit(-1)
+            raise StationConfigError(f"Error loading station configurations: {e}") from e
+
+        loaded = []
+        for station in station_configs:
+            if station["network_type"] == "standard":
+                try:
+                    station = SlotReader.smooth_tags(station)
+                except Exception as e:
+                    network_name = station.get("network_name")
+                    _l.error("*" * 60)
+                    _l.error(f"Skipping station with unusable schedule: {network_name}")
+                    _l.error(f"Station will not be live until this is fixed: {e}")
+                    _l.error("*" * 60)
+                    skipped.append({
+                        "filename": self.station_io.find_config_by_network_name(network_name),
+                        "network_name": network_name,
+                        "error": _schedule_error_message(e),
+                    })
+                    continue
+            loaded.append(station)
+
+        self.stations = sorted(loaded, key=lambda station: station["channel_number"])
+        self.skipped_stations = skipped
+        self._build_indexes()
+        self._confs_signature = self.confs_signature()
+
+        if skipped:
+            _l.warning(f"{len(skipped)} station config(s) skipped and not live:")
+            for entry in skipped:
+                _l.warning(f"  {entry['filename']}: {entry['error']}")
 
     def _build_indexes(self):
         """Build name and channel number indexes for fast lookup."""
+        _l = logging.getLogger("STATIONMANAGER")
         self._name_index = {}
         self._number_index = {}
         for station in self.stations:
-            self._name_index[station["network_name"]] = station
-            self._number_index[station["channel_number"]] = station
+            name = station["network_name"]
+            number = station["channel_number"]
+            if name in self._name_index:
+                _l.warning(f"Duplicate network_name '{name}' - only one will be reachable by name")
+            if number in self._number_index:
+                _l.warning(f"Duplicate channel_number {number} - only one will be reachable by channel")
+            self._name_index[name] = station
+            self._number_index[number] = station
 
     def write_station_config(self, network_name, config_data, is_update=False):
-        """
-        Write a station configuration.
-        Delegates to StationIO for all the work, then reloads.
-        """
+
         # Let StationIO handle validation, uniqueness checks, and file writing
         success, message, file_path = self.station_io.save_station_config(
-            network_name, config_data, self.stations, is_update
+            network_name, config_data, is_update
         )
 
         if success:
@@ -303,12 +395,9 @@ class StationManager(object):
         return success, message, file_path
 
     def delete_station_config(self, network_name):
-        """
-        Delete a station configuration.
-        Delegates to StationIO for all the work, then reloads.
-        """
+
         # Let StationIO handle existence checks and file deletion
-        success, message = self.station_io.remove_station_config(network_name, self.stations)
+        success, message = self.station_io.remove_station_config(network_name)
 
         if success:
             # Reload stations
@@ -344,25 +433,11 @@ class StationManager(object):
         return True
 
     def _reload_stations(self):
-        """Reload all station configurations from disk."""
+
         _l = logging.getLogger("STATIONMANAGER")
         _l.info("Reloading station configurations...")
 
-        # Clear current stations and indexes
-        self.stations = []
-        self._name_index = {}
-        self._number_index = {}
-
-        # Reload from disk (this also rebuilds indexes)
+        # Reload from disk - smooths tags and rebuilds indexes
         self.load_json_stations()
-
-        # Re-apply tag smoothing for standard networks
-        for i in range(len(self.stations)):
-            station = self.stations[i]
-            if station["network_type"] == "standard":
-                self.stations[i] = SlotReader.smooth_tags(station)
-
-        # Rebuild indexes after tag smoothing
-        self._build_indexes()
 
         _l.info(f"Reloaded {len(self.stations)} station(s)")

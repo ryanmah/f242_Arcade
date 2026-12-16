@@ -60,6 +60,8 @@ def test_first_run_seed_creates_the_tree(fs42_home):
     for relative in ("confs", "confs/examples", "runtime", "catalog", "osd", "static"):
         assert (fs42_home / relative).is_dir(), relative
     assert list(paths.confs("examples").glob("*.json"))
+    # The OSD layout is seeded too (upstream renamed it osd.json.example).
+    assert paths.osd_conf().is_file()
 
 
 def test_state_survives_a_reconnect(fs42_home):
