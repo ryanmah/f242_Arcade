@@ -74,10 +74,22 @@ KEY_VIDEO_PID = "video_pid"
 # supervisor knows whose mpv to clean up after a crash.
 KEY_PLAYER_PID = "player_pid"
 KEY_MENU_FRAME = "menu_frame"
+# A menu process kept running hidden so the menu opens at once.  The player
+# asks it to appear over a pipe, with a serial number; the menu answers with
+# KEY_MENU_SHOWN = serial once its window is up, and sets KEY_MENU_OPEN
+# False itself when it hides again.
+KEY_MENU_SHOWN = "menu_shown"
+# The pid of a hidden menu that is waiting to be asked again; anything else
+# once it has decided to exit (after the web portal, say).
+KEY_MENU_WARM = "menu_warm"
 # True while the menu shows the web portal inside mpv: the player's
 # portal_input.lua then forwards mouse, touch and typing from mpv's window as
 # {"raw": {...}} on TOPIC_MENU_INPUT (see fs42.menu.portal.inject).
 KEY_PORTAL_INPUT = "portal_input"
+
+# What a streaming station is playing, from fs42.stream_agent: {"artist",
+# "song", "show", "artwork": <local image path>, ...}.
+KEY_STREAM_METADATA = "stream_metadata"
 
 _local = threading.local()
 _db_path_override = None

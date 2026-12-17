@@ -1,3 +1,15 @@
+"""Now-playing metadata and artwork for streaming stations.
+
+Upstream's agent, which polls a stream's metadata (ICY tags or a JSON
+endpoint named in the station's ``streams`` entry) and downloads its artwork
+for the on-screen display.  Upstream runs it in the OSD process and passes
+everything through files in ``runtime/``; here it is a thread in the player,
+reads the player's status from the state bus, keeps the latest metadata in
+memory for the OSD (``StreamAgent.metadata``), publishes it on the bus as
+``ipc.KEY_STREAM_METADATA``, and keeps artwork in the cache folder.  The
+fetching and parsing below is upstream's, unchanged.
+"""
+
 import json
 import logging
 import re
@@ -9,10 +21,8 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from datetime import datetime
 
-from fs42.station_manager import StationManager
-
-station_manager = StationManager()
-station_configs = station_manager.stations
+from fs42 import ipc
+from fs42 import paths as _paths
 
 LOG = logging.getLogger(__name__)
 
@@ -401,18 +411,22 @@ class StreamAgent:
 
     def __init__(
         self,
-        status_path="runtime/play_status.socket",
-        output_path="runtime/stream_metadata.socket",
-        artwork_dir="runtime",
+        artwork_dir=None,
         station_manager=None,
         check_interval=1.0,
+        read_status=None,
     ):
-        self.status_path = Path(status_path)
-        self.output_path = Path(output_path)
-        self.artwork_dir = Path(artwork_dir)
+        self.artwork_dir = Path(artwork_dir) if artwork_dir else _paths.cache()
         self._cleanup_stale_artwork()
-        self.station_manager = station_manager or StationManager()
+        if station_manager is None:
+            from fs42.station_manager import StationManager
+
+            station_manager = StationManager()
+        self.station_manager = station_manager
         self.check_interval = check_interval
+        self._status_reader = read_status or ipc.get_status
+        # What the OSD reads: replaced whole, never edited in place.
+        self.metadata = {}
 
         self._stop_event = threading.Event()
         self._thread = None
@@ -457,6 +471,7 @@ class StreamAgent:
 
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5.0)
+        self._remove_artwork()
 
         LOG.info("StreamAgent stopped")
 
@@ -484,34 +499,26 @@ class StreamAgent:
         
     def _read_status(self):
         try:
-            with self.status_path.open("r", encoding="utf-8") as status_file:
-                return json.load(status_file)
-        except (OSError, json.JSONDecodeError) as exc:
+            return self._status_reader() or {}
+        except Exception as exc:
             LOG.debug("Unable to read playback status: %s", exc)
             return {}
 
     def _publish(self, metadata):
-        """Replace the published metadata JSON."""
+        """Replace the published metadata."""
         self._metadata_keys.update(metadata.keys())
-        self.output_path.parent.mkdir(parents=True, exist_ok=True)
         metadata["timestamp"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        temporary_path = self.output_path.with_suffix(
-            self.output_path.suffix + ".tmp"
-        )
-
+        self.metadata = dict(metadata)
         try:
-            with temporary_path.open("w", encoding="utf-8") as output_file:
-                json.dump(metadata, output_file, ensure_ascii=False)
-                output_file.write("\n")
+            ipc.set_state(ipc.KEY_STREAM_METADATA, self.metadata)
+            if ipc.legacy_enabled():
+                # Upstream's file, for scripts that read it.
+                from fs42 import platform_compat
 
-            temporary_path.replace(self.output_path)
-
-        except OSError:
-            LOG.exception("Unable to publish stream metadata")
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                platform_compat.atomic_write_text(
+                    _paths.runtime("stream_metadata.socket"), json.dumps(self.metadata, ensure_ascii=False) + "\n")
+        except Exception:
+            LOG.debug("Unable to publish stream metadata", exc_info=True)
 
     def _remove_artwork(self):
         """Remove the artwork file currently owned by this agent."""
@@ -530,8 +537,6 @@ class StreamAgent:
 
     def _cleanup_stale_artwork(self):
         """Remove leftover radio artwork files from previous runs."""
-        from pathlib import Path
-
         artwork_dir = Path(self.artwork_dir)
 
         if not artwork_dir.is_dir():
@@ -563,9 +568,7 @@ class StreamAgent:
 
     def _update(self):
         status = self._read_status()
-        LOG.debug(f"Playback status: {self._read_status()}")
         match = find_active_stream(status, self.station_manager.stations)
-        LOG.debug(f"Match: {match}")
         if match is None:
             if self._active_key is not None:
                 self._clear()

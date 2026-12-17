@@ -31,6 +31,10 @@ def _build_window():
     from fs42.menu.effects import EffectsOverlay
 
     class MenuWindow(QWidget):
+        # What closing the menu does.  None: end the process (a menu started
+        # for one visit).  A warm menu hides instead (see _Host).
+        on_close = None
+
         def __init__(self):
             super().__init__()
             self.setWindowTitle("FieldStation42 Menu")
@@ -135,7 +139,10 @@ def _build_window():
                 top.say("Still working - please wait", "warn")
                 return
             _hand_focus_to_video()
-            QApplication.quit()
+            if self.on_close is not None:
+                self.on_close()
+            else:
+                QApplication.quit()
 
         # ----------------------------------------------------------- input
 
@@ -338,21 +345,193 @@ class _MpvSurface:
                 pass
 
 
-def run_menu_app() -> int:
-    """Body of the menu process."""
+class _Host:
+    """Owns the menu window for the life of the process.
+
+    A menu started for one visit shows its window and the process ends when
+    the window closes.  A *warm* menu (``standby``) is started ahead of time
+    by the player and waits, hidden, with Qt and the menu's modules already
+    loaded - the slow part of opening - then builds a fresh window each time
+    it is asked to appear and goes back to waiting when that closes.
+
+    Waiting costs nothing: a thread sleeps on the player's pipe, and a
+    once-a-second timer checks the player is still there.
+    """
+
+    def __init__(self, app, standby=None):
+        self.app = app
+        self.standby = standby
+        self.window = None
+        self.MenuWindow = _build_window()
+        self.timer = None
+        self.wake = None
+        if standby:
+            self._listen(standby["requests"])
+
+    def _listen(self, requests):
+        import threading
+
+        from PySide6.QtCore import QObject, QTimer, Signal
+
+        class Wake(QObject):
+            requested = Signal(object)
+
+        self.wake = Wake()
+        # Emitted on the listening thread, delivered on this one.
+        self.wake.requested.connect(self._on_request)
+
+        def listen():
+            try:
+                while True:
+                    self.wake.requested.emit(requests.recv())
+            except (EOFError, OSError):
+                self.wake.requested.emit(None)      # the player closed the pipe
+            except RuntimeError:
+                pass                                # Qt is shutting down
+
+        threading.Thread(target=listen, name="fs42-menu-wake", daemon=True).start()
+        self.timer = QTimer()
+        self.timer.timeout.connect(self._watch_player)
+        self.timer.start(PLAYER_POLL_MS)
+        self._set_waiting(True)
+
+    @staticmethod
+    def _set_waiting(waiting):
+        import os
+
+        try:
+            if waiting:
+                ipc.set_state(ipc.KEY_MENU_WARM, os.getpid())
+            elif ipc.get_state(ipc.KEY_MENU_WARM) == os.getpid():
+                ipc.set_state(ipc.KEY_MENU_WARM, None)
+        except Exception:
+            pass
+
+    def show(self):
+        window = self.MenuWindow()
+        if self.standby:
+            # Bound to this window: a page's delayed "close the menu" from an
+            # earlier visit must not close the one that is up now.
+            window.on_close = lambda: self.hide(window)
+        self.window = window
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        return window
+
+    def _watch_player(self):
+        from fs42 import platform_compat
+
+        if self.window is not None:
+            return                  # the window keeps its own watch
+        player = self.standby.get("player")
+        if ipc.shutdown_requested() or (player and not platform_compat.pid_alive(int(player))):
+            self._set_waiting(False)
+            self.app.quit()
+
+    def _on_request(self, request):
+        if request is None:
+            if self.window is None:
+                self.app.quit()
+            return
+        if self.window is not None or not isinstance(request, dict):
+            return
+        import time
+
+        started = time.monotonic()
+        try:
+            # A menu started fresh reads everything from disk; so must this.
+            from fs42.station_manager import StationManager
+
+            StationManager().reload()
+            window = self.show()
+            ipc.set_state(ipc.KEY_MENU_SHOWN, request.get("serial"))
+        except Exception:
+            _l.exception("The warm menu could not open; leaving it to a new one")
+            self.window = None
+            self._set_waiting(False)
+            self.app.quit()
+            return
+        _l.info("Menu shown in %.0f ms", (time.monotonic() - started) * 1000)
+        if window.mpv_surface is None:
+            _take_focus()
+
+    def hide(self, window=None):
+        """The window's close, for a warm menu: back to waiting."""
+        if window is not None and window is not self.window:
+            return
+        window = self.window
+        if window is None:
+            return
+        if window.portal is not None:
+            # The web engine holds a few hundred megabytes; let the process
+            # go and the player start a clean one.
+            self._set_waiting(False)
+            self.app.quit()
+            return
+        self.window = None
+        window.bus_timer.stop()
+        window.player_timer.stop()
+        if window.mpv_surface is not None:
+            window.mpv_surface.close()
+        window.hide()
+        window.deleteLater()
+        self._set_waiting(True)
+        _reset_states()
+
+    def close(self):
+        """The process is ending."""
+        if self.timer is not None:
+            self.timer.stop()
+            self._set_waiting(False)
+        if self.window is None:
+            return              # hidden: the states are not ours to touch
+        if self.window.mpv_surface is not None:
+            self.window.mpv_surface.close()
+        _reset_states()
+
+
+def _reset_states():
+    ipc.set_state(ipc.KEY_PORTAL_INPUT, False)
+    ipc.set_state(ipc.KEY_INPUT_CAPTURE, False)
+    ipc.set_state(ipc.KEY_MENU_PAGE, None)
+    # Last: this is what tells the player the menu has gone.
+    ipc.set_state(ipc.KEY_MENU_OPEN, False)
+
+
+def _take_focus():
+    """Windows: a window opened by a background process is not given the
+    keyboard, and the warm menu has been in the background all along."""
     import os
 
-    surface = _surface()
-    if surface:
+    from fs42 import platform_compat
+
+    if platform_compat.IS_WINDOWS and not os.environ.get("FS42_NO_FOCUS"):
+        platform_compat.focus_window_of_pid_soon(os.getpid(), attempts=4, interval=0.15)
+
+
+def run_menu_app(standby=None) -> int:
+    """Body of the menu process.
+
+    ``standby``: None to show the menu now and exit when it closes, or
+    ``{"offscreen": bool, "player": pid, "requests": Connection}`` to wait
+    hidden for the player's requests (see ``_Host``).
+    """
+    import os
+
+    offscreen = bool(standby["offscreen"]) if standby else bool(_surface())
+    if offscreen:
         # Nothing of ours appears on screen; mpv shows what we render.
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from fs42.menu import portal
 
-    portal.prepare_environment(offscreen=bool(surface))
+    portal.prepare_environment(offscreen=offscreen)
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication(sys.argv)
     signal.signal(signal.SIGINT, lambda *_: app.quit())
+    if standby:
+        app.setQuitOnLastWindowClosed(False)
 
     # Whatever the player has seen, we need our own view of the stations.
     paths.first_run_seed()
@@ -360,29 +539,27 @@ def run_menu_app() -> int:
 
     StationManager()
 
-    MenuWindow = _build_window()
-    window = MenuWindow()
-    window.show()
-    window.raise_()
-    window.activateWindow()
+    host = _Host(app, standby)
+    if not standby:
+        host.show()
     try:
         return app.exec()
     finally:
-        if window.mpv_surface is not None:
-            window.mpv_surface.close()
-        ipc.set_state(ipc.KEY_PORTAL_INPUT, False)
-        ipc.set_state(ipc.KEY_MENU_OPEN, False)
-        ipc.set_state(ipc.KEY_INPUT_CAPTURE, False)
+        host.close()
 
 
-def _menu_entry():
+def _menu_entry(standby=None):
     """Module-level process target (closures cannot be pickled under spawn)."""
-    sys.exit(run_menu_app())
+    sys.exit(run_menu_app(standby))
 
 
-def run_menu():
+def run_menu(standby=None):
     """Start the menu in its own process; returns the Process."""
-    process = multiprocessing.Process(target=_menu_entry, name="fs42-menu")
+    process = multiprocessing.Process(
+        target=_menu_entry, args=(standby,), name="fs42-menu-standby" if standby else "fs42-menu")
+    if standby:
+        # It must never keep the player from exiting.
+        process.daemon = True
     process.start()
     return process
 

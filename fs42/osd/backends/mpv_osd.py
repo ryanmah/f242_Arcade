@@ -23,12 +23,15 @@ from fs42 import paths
 from fs42.osd.config import (
     HAlignment,
     LogoDisplayConfig,
+    RatingDisplayConfig,
     StatusDisplayConfig,
+    StreamArtworkDisplayConfig,
     VAlignment,
     VolumeDisplayConfig,
     load_configs,
 )
 from fs42.osd.backends.base import OSDBackend
+from fs42.osd.content_classifier import ContentType
 from fs42.osd.logo_selector import LogoState
 
 _l = logging.getLogger("OSD.MPV")
@@ -38,9 +41,13 @@ _l = logging.getLogger("OSD.MPV")
 CANVAS_W = 1920
 CANVAS_H = 1080
 
-# Overlay ids. osd-overlay and overlay-add have separate id spaces.
+# Overlay ids. osd-overlay and overlay-add have separate id spaces.  Bitmap
+# overlays (0-63) are drawn in id order, so the menu (42, see
+# fs42.player.menu_host) covers all of these.
 ASS_OVERLAY_ID = 42
 LOGO_OVERLAY_ID = 1
+ARTWORK_OVERLAY_ID = 20
+RATING_OVERLAY_ID = 30
 
 MIN_REDRAW_INTERVAL = 1.0 / 30.0
 
@@ -274,19 +281,18 @@ class _LogoElement:
                 self._frame_index = (self._frame_index + 1) % len(self._frames)
                 self._shown_key = None  # force a redraw of the new frame
 
-    def draw(self):
+    def draw(self, screen_w, screen_h):
+        """``screen_w`` x ``screen_h``: mpv's window, which is what overlay
+        positions are measured in.  (This used the video's own resolution,
+        which put the logo in the wrong place on anything but a video the
+        exact size of the screen.)"""
         if not self.state.visible:
             self._hide()
             return
 
         path = self.state.current_logo_path
         width, height, x_margin, y_margin, halign, valign = self.state.geometry()
-
-        try:
-            video_w = int(self.mpv.width or CANVAS_W)
-            video_h = int(self.mpv.height or CANVAS_H)
-        except Exception:
-            video_w, video_h = CANVAS_W, CANVAS_H
+        video_w, video_h = screen_w, screen_h
 
         target_w = max(1, int(width * video_w))
         target_h = max(1, int(height * video_h))
@@ -355,24 +361,10 @@ class _LogoElement:
                 for index in range(frame_count):
                     image.seek(index)
                     frame = image.convert("RGBA").resize((target_w, target_h), Image.LANCZOS)
-                    if self.state.alpha < 1.0:
-                        alpha_band = frame.getchannel("A").point(
-                            lambda v: int(v * self.state.alpha)
-                        )
-                        frame.putalpha(alpha_band)
-                    # mpv wants premultiplied BGRA.
-                    red, green, blue, alpha = frame.split()
-                    premultiplied = Image.merge(
-                        "RGBA",
-                        (
-                            blue.point(lambda v: v),
-                            green.point(lambda v: v),
-                            red.point(lambda v: v),
-                            alpha,
-                        ),
-                    )
+                    # mpv wants premultiplied BGRA; without the multiply,
+                    # soft edges and see-through logos came out too bright.
                     target = paths.cache(f"osd_logo_{self.overlay_id}_{index}.bgra")
-                    target.write_bytes(premultiplied.tobytes())
+                    target.write_bytes(_bgra(frame, self.state.alpha))
                     frames.append(target)
                     durations.append(max(image.info.get("duration", 100) / 1000.0, 0.01))
         except Exception as e:
@@ -401,12 +393,227 @@ class _LogoElement:
         self._hide()
 
 
+def _bgra(image, alpha=1.0) -> bytes:
+    """A PIL image as the premultiplied BGRA bytes mpv's overlay-add reads."""
+    image = image.convert("RGBA")
+    if alpha < 1.0:
+        image.putalpha(image.getchannel("A").point(lambda v: int(v * max(0.0, alpha))))
+    return image.convert("RGBa").tobytes("raw", "BGRa")
+
+
+def _place(screen_w, screen_h, width, height, halign, valign, x_margin, y_margin):
+    """Top-left corner of a width x height box (pixels), upstream's layout:
+    margins are fractions of half the screen, measured from the aligned edge."""
+    x_margin_px = x_margin * screen_w / 2.0
+    y_margin_px = y_margin * screen_h / 2.0
+    if halign == HAlignment.LEFT:
+        x = x_margin_px
+    elif halign == HAlignment.RIGHT:
+        x = screen_w - width - x_margin_px
+    else:
+        x = (screen_w - width) / 2.0
+    if valign == VAlignment.TOP:
+        y = y_margin_px
+    elif valign == VAlignment.BOTTOM:
+        y = screen_h - height - y_margin_px
+    else:
+        y = (screen_h - height) / 2.0
+    return int(x), int(y)
+
+
+class _ImageOverlay:
+    """One still picture on mpv's overlay plane, redrawn only when it changes."""
+
+    def __init__(self, mpv, overlay_id):
+        self.mpv = mpv
+        self.overlay_id = overlay_id
+        self._shown = None
+        self._turn = 0
+
+    def show(self, path, x, y, width, height, alpha=1.0, fit=False):
+        """Draw ``path`` in the box; ``fit`` keeps its shape, centred.  False if it could not."""
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            self.hide()
+            return False
+        key = (str(path), stamp, x, y, width, height, round(alpha, 3), fit)
+        if key == self._shown:
+            return True
+        if width < 1 or height < 1:
+            self.hide()
+            return False
+        try:
+            from PIL import Image
+
+            with Image.open(path) as source:
+                image = source.convert("RGBA")
+            if fit:
+                scale = min(width / image.width, height / image.height)
+                size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
+                x += (width - size[0]) // 2
+                y += (height - size[1]) // 2
+            else:
+                size = (width, height)
+            image = image.resize(size, Image.LANCZOS)
+            # Two files in turn: mpv may still be reading the one on screen.
+            target = paths.cache(f"osd_image_{self.overlay_id}_{self._turn}.bgra")
+            target.write_bytes(_bgra(image, alpha))
+            self._turn ^= 1
+            self.mpv.command("overlay-add", self.overlay_id, x, y, str(target), 0, "bgra",
+                             size[0], size[1], size[0] * 4)
+        except Exception as e:
+            _l.warning("Could not draw %s: %s", path, e)
+            self.hide()
+            return False
+        self._shown = key
+        return True
+
+    def hide(self):
+        if self._shown is None:
+            return
+        self._shown = None
+        try:
+            self.mpv.command("overlay-remove", self.overlay_id)
+        except Exception:
+            pass
+
+    close = hide
+
+
+class _RatingElement:
+    """The programme's content rating (from its .nfo), as a badge.
+
+    Upstream's RatingDisplay: up for ``display_time`` seconds whenever the
+    programme, channel or rating changes, and only over features.
+    """
+
+    EXTENSIONS = (".png", ".jpg", ".jpeg")
+
+    def __init__(self, mpv, config: RatingDisplayConfig, overlay_id):
+        self.config = config
+        self.overlay = _ImageOverlay(mpv, overlay_id)
+        self.key = None
+        self.image = None
+        self.content_type = ContentType.UNKNOWN
+        self.time_since_change = float("inf")
+
+    @staticmethod
+    def normalize(value):
+        # The player already tidies the rating; upper-case to match file names.
+        return (str(value).strip().upper() or None) if value else None
+
+    def find_image(self, rating):
+        if not rating:
+            return None
+        directory = paths.resolve_user_path(self.config.directory)
+        try:
+            for path in sorted(directory.iterdir()):
+                if path.is_file() and path.suffix.lower() in self.EXTENSIONS and path.stem.upper() == rating:
+                    return path
+        except OSError:
+            pass
+        return None
+
+    def update(self, dt, status):
+        self.time_since_change += dt
+        if not status:
+            self.key, self.image, self.content_type = None, None, ContentType.UNKNOWN
+            return
+        rating = self.normalize(status.get("content_rating"))
+        key = (rating, status.get("title"), status.get("network_name"))
+        if key != self.key:
+            self.key = key
+            self.time_since_change = 0.0
+            self.image = self.find_image(rating)
+        self.content_type = status.get("content_type") or ContentType.UNKNOWN
+
+    def draw(self, screen_w, screen_h):
+        config = self.config
+        visible = (
+            self.image is not None
+            # Never carry a rating into commercials and bumpers.
+            and self.content_type == ContentType.FEATURE
+            and (config.always_show or self.time_since_change < config.display_time)
+        )
+        if not visible:
+            self.overlay.hide()
+            return
+        width, height = int(config.width * screen_w), int(config.height * screen_h)
+        x, y = _place(screen_w, screen_h, width, height, config.halign, config.valign,
+                      config.x_margin, config.y_margin)
+        self.overlay.show(self.image, x, y, width, height, alpha=config.alpha)
+
+    def close(self):
+        self.overlay.close()
+
+
+class _StreamArtElement:
+    """Cover art for a streaming station (upstream's StreamArtworkDisplay).
+
+    ``metadata`` is a callable returning the stream agent's latest findings.
+    """
+
+    def __init__(self, mpv, config: StreamArtworkDisplayConfig, overlay_id, metadata, station_for=None):
+        self.config = config
+        self.overlay = _ImageOverlay(mpv, overlay_id)
+        self.metadata = metadata
+        self.station_for = station_for or self._station_by_name
+        self.artwork = None
+        self.station = {}
+        self._network = None
+
+    @staticmethod
+    def _station_by_name(name):
+        from fs42.station_manager import StationManager
+
+        return StationManager().station_by_name(name)
+
+    def update(self, dt, status):
+        status = status or {}
+        streaming = status.get("status") == "playing" and status.get("content_type") == ContentType.STREAM
+        artwork = (self.metadata() or {}).get("artwork") if streaming else None
+        self.artwork = artwork if artwork and str(artwork).strip() else None
+        network = status.get("network_name")
+        if network != self._network:
+            self._network = network
+            station = self.station_for(network) if network else None
+            self.station = station if isinstance(station, dict) else {}
+
+    def _setting(self, name, cast=float):
+        default = getattr(self.config, name)
+        value = self.station.get(f"streamart_{name}", default)
+        try:
+            if cast is float:
+                return float(value)
+            return cast[str(value).upper()]
+        except (KeyError, TypeError, ValueError):
+            return default
+
+    def draw(self, screen_w, screen_h):
+        if not self.artwork or self.station.get("show_streamart", True) is False:
+            self.overlay.hide()
+            return
+        width = int(self._setting("width") * screen_w)
+        height = int(self._setting("height") * screen_h)
+        x, y = _place(screen_w, screen_h, width, height,
+                      self._setting("halign", HAlignment), self._setting("valign", VAlignment),
+                      self._setting("x_margin"), self._setting("y_margin"))
+        # Fitted inside the box, never stretched.
+        self.overlay.show(self.artwork, x, y, width, height, alpha=self._setting("alpha"), fit=True)
+
+    def close(self):
+        self.overlay.close()
+
+
 class MpvOSD(OSDBackend):
     def __init__(self, mpv, config_entries=None):
         self.mpv = mpv
         self.status_elements = []
         self.volume_elements = []
         self.logo_elements = []
+        self.image_elements = []        # ratings and stream artwork
+        self.stream_agent = None
         self._last_tick = time.monotonic()
         self._last_payload = None
 
@@ -428,6 +635,46 @@ class MpvOSD(OSDBackend):
                 self.logo_elements.append(
                     _LogoElement(mpv, config, LOGO_OVERLAY_ID + len(self.logo_elements))
                 )
+            elif kind == "rating":
+                count = sum(isinstance(e, _RatingElement) for e in self.image_elements)
+                self.image_elements.append(_RatingElement(mpv, config, RATING_OVERLAY_ID + count))
+            elif kind == "streamart":
+                count = sum(isinstance(e, _StreamArtElement) for e in self.image_elements)
+                self.image_elements.append(
+                    _StreamArtElement(mpv, config, ARTWORK_OVERLAY_ID + count, self._stream_metadata))
+
+        if any(isinstance(e, _StreamArtElement) for e in self.image_elements):
+            self._start_stream_agent()
+
+    def _start_stream_agent(self):
+        """Artwork needs someone fetching it; nothing else does, so the agent
+        only runs when osd.json asks for a StreamArtworkDisplay."""
+        try:
+            from fs42.stream_agent import StreamAgent
+
+            self.stream_agent = StreamAgent()
+            self.stream_agent.start()
+        except Exception as e:
+            _l.warning("Stream artwork is unavailable: %s", e)
+            self.stream_agent = None
+
+    def _stream_metadata(self):
+        return self.stream_agent.metadata if self.stream_agent is not None else {}
+
+    def _screen_size(self):
+        """mpv's window in pixels - what overlay-add positions are measured in."""
+        now = time.monotonic()
+        if getattr(self, "_screen_checked", 0.0) + 2.0 > now:
+            return self._screen
+        self._screen_checked = now
+        self._screen = getattr(self, "_screen", (CANVAS_W, CANVAS_H))
+        try:
+            width, height = int(self.mpv.osd_width or 0), int(self.mpv.osd_height or 0)
+            if width > 0 and height > 0:
+                self._screen = (width, height)
+        except Exception:
+            pass
+        return self._screen
 
     def tick(self):
         now = time.monotonic()
@@ -445,9 +692,11 @@ class MpvOSD(OSDBackend):
             element.update(dt, status)
         for element in self.volume_elements:
             element.update(dt, volume)
-        for element in self.logo_elements:
-            element.update(dt, status)
-            element.draw()
+        if self.logo_elements or self.image_elements:
+            screen_w, screen_h = self._screen_size()
+            for element in self.logo_elements + self.image_elements:
+                element.update(dt, status)
+                element.draw(screen_w, screen_h)
 
         self._draw_ass()
 
@@ -538,8 +787,14 @@ class MpvOSD(OSDBackend):
         return getattr(self, "_aspect", CANVAS_W / CANVAS_H)
 
     def close(self):
-        for element in self.logo_elements:
+        for element in self.logo_elements + self.image_elements:
             element.close()
+        if self.stream_agent is not None:
+            try:
+                self.stream_agent.stop()
+            except Exception:
+                pass
+            self.stream_agent = None
         try:
             self.mpv.command("osd-overlay", ASS_OVERLAY_ID, "none", "", 0, 0, 0)
         except Exception:

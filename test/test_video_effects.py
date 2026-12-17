@@ -65,26 +65,6 @@ def test_shader_follows_the_screen_style():
     assert "3.0 - 2.0 * x" not in video_effects.shader_source({**base, "scanline_style": "hard"})
 
 
-def test_apply_to_mpv_sets_and_clears_the_shader(home):
-    calls = []
-
-    class FakeMpv:
-        def command(self, *args):
-            calls.append(args)
-
-    mpv = FakeMpv()
-    assert video_effects.apply_to_mpv(mpv, {"scanline_opacity": 0.3})
-    assert calls[-1][:3] == ("change-list", "glsl-shaders", "set")
-    shader = calls[-1][3]
-    assert os.path.exists(shader) and "0.300" in open(shader).read()
-    assert video_effects.apply_to_mpv(mpv, {"scanline_opacity": 0.5})
-    assert calls[-1][3] != shader and not os.path.exists(shader)   # new file, old one gone
-    assert video_effects.apply_to_mpv(mpv, {})
-    assert calls[-1] == ("change-list", "glsl-shaders", "clr", "")
-    video_effects.cleanup_shader_files()
-    assert not list(paths.cache().glob("fs42_crt_*.glsl"))
-
-
 def test_save_round_trips_through_main_config(home):
     from fs42.station_manager import StationManager
 

@@ -3,10 +3,11 @@
 One set of numbers, kept as ``"video_effects"`` in main_config.json, drives
 two renderers:
 
-* the player hands mpv a small GLSL user shader (``--glsl-shaders``) that
-  darkens every Nth output line and sprinkles per-frame noise - this runs on
-  the GPU at output resolution, so it costs next to nothing and the lines
-  are screen pixels, not video pixels;
+* the player hands mpv a small GLSL user shader (``shader_source`` here,
+  installed by ``fs42.player.shaders``) that darkens every Nth output line
+  and sprinkles per-frame noise - this runs on the GPU at output resolution,
+  so it costs next to nothing and the lines are screen pixels, not video
+  pixels;
 * the menu draws the same lines and noise on a transparent layer above its
   pages (``fs42.menu.app``).
 
@@ -26,7 +27,6 @@ is generated from the same numbers, so the menu and the video match.
 
 import json
 import logging
-import os
 
 from fs42 import paths
 
@@ -204,41 +204,3 @@ vec4 hook() {{
     return c;
 }}
 """
-
-
-_serial = 0
-
-
-def apply_to_mpv(mpv, values) -> bool:
-    """Install (or clear) the shader on a running mpv.  Returns True on success."""
-    global _serial
-    values = clean(values)
-    try:
-        if is_off(values):
-            mpv.command("change-list", "glsl-shaders", "clr", "")
-            return True
-        # mpv only reloads a shader when the option value changes, so each
-        # version gets its own file name; the previous one is removed.
-        _serial += 1
-        folder = paths.cache()
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"fs42_crt_{os.getpid()}_{_serial}.glsl"
-        path.write_text(shader_source(values), encoding="utf-8")
-        mpv.command("change-list", "glsl-shaders", "set", str(path))
-        previous = folder / f"fs42_crt_{os.getpid()}_{_serial - 1}.glsl"
-        try:
-            previous.unlink()
-        except OSError:
-            pass
-        return True
-    except Exception as e:
-        _l.warning("Could not apply video effects to mpv: %s", e)
-        return False
-
-
-def cleanup_shader_files():
-    try:
-        for path in paths.cache().glob(f"fs42_crt_{os.getpid()}_*.glsl"):
-            path.unlink()
-    except Exception:
-        pass

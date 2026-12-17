@@ -80,10 +80,44 @@ class LogoDisplayConfig(BaseModel):
     default_logo_alpha: float = 1.0
 
 
+class RatingDisplayConfig(BaseModel):
+    """A content-rating badge (TV-PG, R, ...) at the start of a programme.
+
+    The rating comes from the programme's .nfo file; the picture is the file
+    in ``directory`` named after it (``TV-14.png``, ``PG-13.jpg``).
+    """
+    directory: str = "runtime/ratings"
+    halign: HAlignment = HAlignment.RIGHT
+    valign: VAlignment = VAlignment.TOP
+    width: float = 0.08
+    height: float = 0.10
+    x_margin: float = 0.02
+    y_margin: float = 0.22
+    alpha: float = 1.0
+    display_time: float = 12.0
+    always_show: bool = False
+
+
+class StreamArtworkDisplayConfig(BaseModel):
+    """Cover art for what a streaming station is playing.
+
+    A station can override any of these with ``streamart_<name>`` in its own
+    config, or switch the artwork off with ``"show_streamart": false``.
+    """
+    halign: HAlignment = HAlignment.CENTER
+    valign: VAlignment = VAlignment.CENTER
+    width: float = 0.28125
+    height: float = 0.5
+    x_margin: float = 0.0
+    y_margin: float = 0.0
+    alpha: float = 1.0
+
+
 def load_configs(path=None):
     """Read osd.json into a list of (kind, config) pairs.
 
-    ``kind`` is one of "status", "volume" or "logo".  A HybridDisplay entry
+    ``kind`` is one of "status", "volume", "logo", "rating" or "streamart".
+    A HybridDisplay entry
     expands to one logo plus one status config built from the same object,
     which is what upstream intended (its implementation appended stale names
     from the previous loop iteration instead).
@@ -114,6 +148,10 @@ def load_configs(path=None):
                     entries.append(("status", StatusDisplayConfig.model_validate(obj)))
                 elif kind == "VolumeDisplay":
                     entries.append(("volume", VolumeDisplayConfig.model_validate(obj)))
+                elif kind == "RatingDisplay":
+                    entries.append(("rating", RatingDisplayConfig.model_validate(obj)))
+                elif kind == "StreamArtworkDisplay":
+                    entries.append(("streamart", StreamArtworkDisplayConfig.model_validate(obj)))
                 else:
                     _l.warning("Unrecognized osd object type: %s", kind)
             except Exception as e:

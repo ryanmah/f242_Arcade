@@ -9,14 +9,18 @@ is fine for standard-definition tapes and wasteful for HD, HEVC or AV1 files
 one.  ``"hwdec"`` in main_config.json:
 
 * ``"auto"`` (the default) - decode on the GPU with the methods mpv itself
-  whitelists as safe for the platform, in their *copy* form: frames come back
-  to system memory, so every video filter the player uses (the tune-in
-  static, the scramble effects, fades) works exactly as it does with
-  software decoding.  mpv falls back to software by itself when the GPU
-  cannot decode a file.
-* ``"no"`` - software decoding, as before.
-* anything else - passed to mpv as is (``"auto-safe"`` for zero-copy,
-  ``"vaapi"``, ...).
+  whitelists as safe for the platform.  Where the player's own picture
+  effects are GPU shaders (see ``fs42.player.effects_host``) decoded frames
+  stay on the graphics card from decoder to screen (zero-copy), with the
+  *copy* methods next in line; where the effects are ffmpeg filters, which
+  need the picture in system memory, only the copy methods are used.  mpv
+  falls back to software by itself when the GPU cannot decode a file.
+* ``"copy"`` - GPU decoding, always in the copy form.
+* ``"no"`` - software decoding, as upstream.
+* anything else - passed to mpv as is (``"auto-safe"``, ``"vaapi"``, ...).
+
+**Signal effects.**  ``"signal_effects"``: ``"auto"``, ``"gpu"`` or ``"cpu"``
+- where the tune-in static and scrambles are drawn.
 
 **Everything else.**  ``"mpv_options": {"profile": "fast"}`` passes any mpv
 option through, for tuning a particular machine without a code change.
@@ -34,8 +38,17 @@ _AUTO_HWDEC = {
     "linux": "vaapi-copy,nvdec-copy",
     "darwin": "videotoolbox-copy",
 }
+# The same decoders, handing frames straight to the renderer when they can.
+_AUTO_HWDEC_ZERO_COPY = {
+    "win32": "d3d11va,nvdec,d3d11va-copy,nvdec-copy",
+    "linux": "vaapi,nvdec,vaapi-copy,nvdec-copy",
+    "darwin": "videotoolbox,videotoolbox-copy",
+}
+# mpv video outputs that run user shaders.
+GPU_RENDERERS = ("gpu-next", "gpu")
 _OFF = {"no", "off", "false", "none", "software", ""}
 _ON = {"auto", "on", "true", "yes", "default"}
+_COPY = {"copy", "auto-copy"}
 
 # The player owns these; a stray entry in "mpv_options" must not break it.
 _RESERVED = {
@@ -53,7 +66,56 @@ _VA_DRIVER_DIRS = (
 )
 
 
-def hwdec_value(conf, platform=None) -> str:
+def signal_setting(conf) -> str:
+    """``"signal_effects"`` from main_config: "auto", "gpu" or "cpu"."""
+    value = (conf or {}).get("signal_effects", "auto")
+    if value is False:
+        return "cpu"
+    text = str(value).strip().lower()
+    if text in ("cpu", "ffmpeg", "filter", "filters", "off", "no"):
+        return "cpu"
+    if text in ("gpu", "shader", "shaders"):
+        return "gpu"
+    return "auto"
+
+
+def gpu_effects_expected(conf, vo=None, headless=False) -> bool:
+    """Before mpv starts: will the signal effects be shaders?
+
+    ``vo`` is the video output mpv is being told to use, None for its own
+    default - a GPU renderer in any mpv this app can use.  A wrong guess costs
+    nothing but a decoder restart: the player checks what mpv really chose
+    and moves to copy decoding before it uses a CPU filter.
+    """
+    if headless:
+        return False
+    setting = signal_setting(conf)
+    if setting != "auto":
+        return setting == "gpu"
+    return not vo or str(vo).split(",")[0].strip() in GPU_RENDERERS
+
+
+def copy_form(hwdec) -> str:
+    """An ``hwdec`` value limited to methods that return frames to memory."""
+    out = []
+    # mpv reports the option as a list; main_config has it as a string.
+    entries = hwdec if isinstance(hwdec, (list, tuple)) else str(hwdec or "no").split(",")
+    for entry in entries:
+        entry = str(entry).strip()
+        if not entry:
+            continue
+        if entry in ("no", "auto-copy", "auto-copy-safe") or entry.endswith("-copy"):
+            pass
+        elif entry in ("auto", "auto-safe", "yes"):
+            entry = "auto-copy-safe"
+        else:
+            entry += "-copy"
+        if entry not in out:
+            out.append(entry)
+    return ",".join(out) or "no"
+
+
+def hwdec_value(conf, platform=None, zero_copy=False) -> str:
     """The value for mpv's ``--hwdec`` from main_config's ``"hwdec"``."""
     platform = platform or sys.platform
     setting = (conf or {}).get("hwdec", "auto")
@@ -64,8 +126,9 @@ def hwdec_value(conf, platform=None) -> str:
     text = str(setting).strip().lower()
     if text in _OFF:
         return "no"
-    if text in _ON:
-        for prefix, value in _AUTO_HWDEC.items():
+    if text in _ON or text in _COPY:
+        table = _AUTO_HWDEC_ZERO_COPY if zero_copy and text in _ON else _AUTO_HWDEC
+        for prefix, value in table.items():
             if platform.startswith(prefix):
                 return value
         return "auto-copy-safe"
@@ -87,12 +150,18 @@ def user_options(conf) -> dict:
     return options
 
 
-def machine_options(conf, headless=False) -> dict:
-    """Decode settings plus the user's own overrides, the latter winning."""
+def machine_options(conf, headless=False, vo=None) -> dict:
+    """Decode settings plus the user's own overrides, the latter winning.
+
+    ``vo`` is the video output the player has already settled on, if any.
+    Apply the result last: ``"mpv_options"`` is the user's final word.
+    """
+    user = user_options(conf)
     options = {}
     if not headless:
-        options["hwdec"] = hwdec_value(conf)
-    options.update(user_options(conf))
+        zero_copy = gpu_effects_expected(conf, vo=user.get("vo", vo))
+        options["hwdec"] = hwdec_value(conf, zero_copy=zero_copy)
+    options.update(user)
     return options
 
 

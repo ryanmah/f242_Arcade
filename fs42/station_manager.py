@@ -229,6 +229,11 @@ class StationManager(object):
                     "custom_holidays",
                     "api_key",
                     "standby_image",
+                    # machine tuning (fs42/mpv_setup.py)
+                    "hwdec",
+                    "mpv_options",
+                    "signal_effects",
+                    "menu_warm",
                 ]
 
                 for unknown in self.station_io.unknown_main_config_keys(d):

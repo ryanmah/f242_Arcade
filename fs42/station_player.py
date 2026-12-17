@@ -1,6 +1,4 @@
-from enum import Enum
 import logging
-from pathlib import Path
 
 import multiprocessing
 import time
@@ -9,7 +7,6 @@ import json
 import os
 import glob
 import random
-from python_mpv_jsonipc import MPV
 
 from fs42 import ipc
 from fs42 import paths
@@ -29,54 +26,19 @@ from fs42.liquid_manager import PlayPoint, ScheduleNotFound
 from fs42.play_point_query import PlayPointQuery, SchedulePastEnd, ScheduleBeforeStart
 from fs42.station_manager import StationManager
 from fs42.slot_reader import SlotReader
+# What this fork adds around upstream's player lives in fs42/player/ (see its
+# __init__): keeping it out of this file keeps upstream merges small.
+from fs42.player.outcome import PlayerOutcome, PlayerState  # noqa: F401  (re-exported)
+from fs42.player.mpv_host import MpvHostMixin, _caption_options
+from fs42.player.menu_host import MenuHostMixin
+from fs42.player.effects_host import EffectsHostMixin
+from fs42.player.guide_host import GuideHostMixin, _guide_commands
+from fs42.player.intro import IntroMixin
 
 logging.basicConfig(format="%(asctime)s %(levelname)s:%(name)s:%(message)s", level=logging.INFO)
 
 
-MENU_OVERLAY_ID = 42
 STARTUP_FADE_SECONDS = 3.0
-
-
-def _remember_volume(level: int):
-    """Keep the volume in main_config.json so the next start uses it."""
-    try:
-        import json
-
-        from fs42.platform_compat import atomic_write_text
-
-        path = paths.confs("main_config.json")
-        try:
-            with open(path) as f:
-                config = json.load(f)
-            if not isinstance(config, dict):
-                config = {}
-        except FileNotFoundError:
-            config = {}
-        if config.get("volume") == level:
-            return
-        config["volume"] = level
-        atomic_write_text(path, json.dumps(config, indent=4))
-    except Exception as e:
-        logging.getLogger("FieldPlayer").debug("Could not save the volume: %s", e)
-
-
-def _caption_options(on: bool) -> dict:
-    if on:
-        return {"sid": "auto", "sub_auto": "exact", "sub_visibility": True}
-    return {"sid": "no", "sub_auto": "no", "sub_visibility": False}
-
-
-def _guide_channel_runner():
-    from fs42.guide_tk import guide_channel_runner
-
-    return guide_channel_runner
-
-
-def _guide_commands():
-    from fs42.guide_tk import GuideCommands
-
-    return GuideCommands
-
 
 
 def update_status_socket(
@@ -121,29 +83,7 @@ def update_status_socket(
     ipc.set_status(status_obj)
 
 
-class PlayerState(Enum):
-    FAILED = 1
-    EXITED = 2
-    SUCCESS = 3
-    CHANNEL_CHANGE = 4
-    EXIT_COMMAND = 5
-    PLAY_FILE = 6
-    PARENTAL_CONTROLS = 7
-    NO_SCHEDULE = 8
-    BREAK_IN = 9
-    RELOAD_STATIONS = 10
-
-
-class PlayerOutcome:
-    def __init__(self, status=PlayerState.SUCCESS, payload=None):
-        self.status = status
-        self.payload = payload
-
-
-class StationPlayer:
-    # Called (on mpv's reader thread) when mpv dies without being asked to.
-    on_mpv_crash = None
-
+class StationPlayer(MpvHostMixin, MenuHostMixin, EffectsHostMixin, GuideHostMixin, IntroMixin):
     MPV_RUNTIME_COMMANDS = {
         "toggle_subtitles": ("cycle", "sub-visibility"),
         "cycle_subtitles": ("cycle", "sub"),
@@ -232,88 +172,7 @@ class StationPlayer:
         self.headless = StationManager().server_conf["headless"]
 
         if not mpv:
-            self._l.info("Starting MPV instance")
-
-            # python-mpv-jsonipc adds the \\.\pipe\ prefix itself on Windows,
-            # so this must be a bare name there and a real path elsewhere.
-            self.ipc_endpoint = platform_compat.mpv_ipc_name()
-            mpv_binary = paths.bin_path("mpv") if start_it else None
-            if start_it and mpv_binary is None:
-                self._l.error(
-                    "Could not find mpv. Install it or set \"mpv_path\" in %s",
-                    paths.confs("main_config.json"),
-                )
-
-            mpv_kwargs = {
-                "start_mpv": start_it,
-                "ipc_socket": self.ipc_endpoint,
-                "input_default_bindings": False,
-                # "View: Fullscreen / Windowed" on the menu.
-                "fs": bool(StationManager().server_conf.get("fullscreen", True)),
-                # A window, when there is one, never bigger than the screen.
-                "autofit_larger": "80%x80%",
-                # Captions: off unless turned on from the menu.  sid=no stops
-                # mpv picking an embedded or side-by-side subtitle track at
-                # all; sub-visibility hides one even if a remote selects it.
-                **_caption_options(bool(StationManager().server_conf.get("captions", False))),
-                "idle": True,
-                "force_window": True,
-                # Still images (title cards, PPV art) stay up until replaced.
-                "image_display_duration": "inf",
-                "script_opts": "osc-idlescreen=no",
-                "hr_seek": "yes",
-            }
-            if self.headless:
-                # Upstream's "headless": audio only, no video window at all.
-                mpv_kwargs.pop("fs", None)
-                mpv_kwargs.pop("force_window", None)
-                mpv_kwargs.pop("autofit_larger", None)
-                mpv_kwargs["vo"] = "null"
-                mpv_kwargs["audio_display"] = "no"
-            # Hardware decoding and the user's own "mpv_options".
-            from fs42 import mpv_setup
-
-            if start_it:
-                mpv_setup.prepare_environment()
-            mpv_kwargs.update(mpv_setup.machine_options(StationManager().server_conf, headless=self.headless))
-            if start_it and not self.headless:
-                self._l.info("mpv decoding: hwdec=%s", mpv_kwargs.get("hwdec"))
-            saved_volume = StationManager().server_conf.get("volume")
-            if isinstance(saved_volume, (int, float)):
-                mpv_kwargs["volume"] = max(0, min(100, int(saved_volume)))
-            from fs42 import gamescope
-
-            if start_it and not self.headless and gamescope.active():
-                # Under gamescope mpv's Vulkan output trips gamescope's own
-                # WSI layer ("vkroots.h: Assertion `obj' failed") and mpv
-                # aborts as soon as its window opens.  The same renderer
-                # over OpenGL is fine.
-                mpv_kwargs["vo"] = "gpu"
-                mpv_kwargs["gpu_api"] = StationManager().server_conf.get("gamescope_gpu_api") or "opengl"
-                self._l.info("gamescope: mpv uses vo=gpu, gpu-api=%s", mpv_kwargs["gpu_api"])
-            if mpv_binary is not None:
-                mpv_kwargs["mpv_location"] = str(mpv_binary)
-            if start_it and self._mpv_supports(mpv_binary, "osd-fonts-dir"):
-                # Lets the OSD (channel number and name) use the same VCR
-                # face as the menu without installing the font.  mpv 0.40+;
-                # older builds only know sub-fonts-dir, which leaves the OSD
-                # on its default face.
-                mpv_kwargs["osd_fonts_dir"] = str(paths.menu_fonts_dir())
-            if start_it:
-                # Closing the mpv window or pressing q is the only "I want out"
-                # affordance in a windowed build with no console.
-                mpv_kwargs["quit_callback"] = self._on_mpv_quit
-
-            self.mpv = MPV(**mpv_kwargs)
-            if start_it:
-                # So whoever outlives this process can find its mpv.
-                ipc.set_state(ipc.KEY_PLAYER_PID, os.getpid())
-                ipc.set_state(ipc.KEY_VIDEO_PID, self._mpv_pid())
-            if start_it and not self.headless:
-                self._bind_menu_keys()
-                self._load_portal_input()
-                self._focus_video_window()
-                self.apply_video_effects()
+            self.mpv = self._start_mpv(start_it)
         else:
             self.mpv = mpv
             self.ipc_endpoint = None
@@ -362,437 +221,6 @@ class StationPlayer:
                 self._prewarmer.start()
             except Exception as e:
                 self._l.warning("Media pre-warm unavailable: %s", e)
-
-    # ------------------------------------------------ effects over the guide
-
-    def _overlay_alive(self):
-        process = getattr(self, "overlay_process", None)
-        return process is not None and process.is_alive()
-
-    def _overlay_send(self, message, values=None):
-        """Show/hide/update the see-through CRT layer used over the guide."""
-        from fs42 import video_effects
-
-        values = video_effects.clean(values) if values is not None else video_effects.load()
-        if message == "show" and video_effects.is_off(values):
-            message = "hide"
-        if message in ("hide", "values") and not self._overlay_alive():
-            return
-        if message == "show" and not self._overlay_alive():
-            if self._overlay_supported is None:
-                from fs42.effects_overlay import compositing_available
-
-                self._overlay_supported = compositing_available()
-                if not self._overlay_supported:
-                    self._l.info("No compositor: video effects will not cover the guide channel")
-            if not self._overlay_supported:
-                return
-            try:
-                from fs42.effects_overlay import _overlay_entry
-
-                self.overlay_queue = multiprocessing.Queue()
-                self.overlay_process = multiprocessing.Process(
-                    target=_overlay_entry, args=(self.overlay_queue,), name="fs42-effects")
-                self.overlay_process.daemon = True
-                self.overlay_process.start()
-            except Exception as e:
-                self._l.warning("Could not start the effects overlay: %s", e)
-                self.overlay_process = None
-                return
-        try:
-            if message == "hide":
-                self.overlay_queue.put(("hide",))
-            else:
-                self.overlay_queue.put((message, values))
-        except Exception:
-            pass
-
-    def _stop_overlay(self):
-        if self.overlay_process is None:
-            return
-        try:
-            if self.overlay_process.is_alive():
-                self.overlay_queue.put(("exit",))
-                self.overlay_process.join(timeout=2)
-            if self.overlay_process.is_alive():
-                self.overlay_process.terminate()
-        except Exception:
-            pass
-        self.overlay_process = None
-        self.overlay_queue = None
-
-    def apply_video_effects(self, values=None):
-        """Put the CRT scanline/noise shader on mpv (saved settings by default)."""
-        from fs42 import video_effects
-
-        values = video_effects.clean(values) if values is not None else video_effects.load()
-        # (Called once from __init__ before the overlay attributes exist.)
-        if getattr(self, "_guide_showing", False):
-            self._overlay_send("show", values)
-        elif hasattr(self, "overlay_process"):
-            self._overlay_send("values", values)
-        if self.mpv is None:
-            return
-        if video_effects.apply_to_mpv(self.mpv, values):
-            self._l.info("Video effects: scanlines %.0f%% every %dpx, noise %.0f%% at %dpx",
-                         values["scanline_opacity"] * 100, values["scanline_size"],
-                         values["noise_opacity"] * 100, values["noise_grain"])
-
-    @staticmethod
-    def _mpv_supports(binary, option: str) -> bool:
-        """Whether this mpv knows an option (only probed for non-bundled mpv)."""
-        if binary is None:
-            return False
-        try:
-            if paths.bin_dir() in Path(binary).parents:
-                return True         # the bundled build is recent enough
-            result = platform_compat.run_hidden(
-                [str(binary), "--no-config", "--list-options"], capture_output=True, text=True, timeout=10
-            )
-            return f"--{option}" in (result.stdout or "")
-        except Exception:
-            return False
-
-    def _on_mpv_quit(self):
-        """mpv is gone.
-
-        Closed by the user (or by us): bring the whole app down with it.
-        Crashed - a GPU driver hiccup, a resume from sleep - is different:
-        this is an appliance, so the player bows out and the supervisor
-        starts a fresh one, picture and all, instead of the app vanishing.
-        """
-        if getattr(self, "_mpv_crash_handled", False):
-            return
-        code = None if getattr(self, "_mpv_closed", False) else self._mpv_exit_code()
-        crashed = code is not None and code not in (0, 4)
-        if crashed and callable(self.on_mpv_crash):
-            self._l.error("mpv died unexpectedly (exit code %s) - restarting the player", code)
-            self._mpv_crash_handled = True
-            try:
-                self.on_mpv_crash()
-                return
-            except Exception as e:
-                self._mpv_crash_handled = False
-                self._l.debug("crash handler failed: %s", e)
-        self._l.info("mpv exited - requesting application shutdown")
-        try:
-            ipc.request_shutdown("mpv_quit")
-        except Exception:
-            pass
-
-    def _mpv_exit_code(self):
-        """mpv's exit status once it has stopped, or None if unknown."""
-        try:
-            process = self.mpv.mpv_process.process
-        except AttributeError:
-            return None
-        try:
-            return process.wait(timeout=2)
-        except Exception:
-            return process.poll()
-
-    def attach_osd(self):
-        """Create the on-screen display bound to this mpv instance."""
-        try:
-            from fs42.osd.backends import create_backend
-
-            self.osd = create_backend(self.mpv)
-        except Exception as e:
-            self._l.warning("On-screen display unavailable: %s", e)
-            self.osd = None
-        return self.osd
-
-    def tick_osd(self):
-        self.poll_menu()
-        if self.osd is not None:
-            try:
-                self.osd.tick()
-            except Exception as e:
-                self._l.debug("OSD tick failed: %s", e)
-                self.osd = None
-
-    def set_volume(self, action):
-        """Volume through mpv rather than the system mixer.
-
-        Upstream shelled out to amixer/pactl/wpctl, none of which exist on
-        Windows.  Driving mpv's own properties also scopes volume to the TV
-        rather than the whole machine, which is what an appliance should do.
-        """
-        step = StationManager().server_conf.get("volume_step", 5)
-        try:
-            current = self.mpv.volume
-            current = 100 if current is None else float(current)
-            if action == "up":
-                self.mpv.volume = min(100.0, current + step)
-            elif action == "down":
-                self.mpv.volume = max(0.0, current - step)
-            elif action == "mute":
-                self.mpv.mute = not bool(self.mpv.mute)
-            elif str(action).isdigit():
-                # An absolute level, from the menu's volume slider.
-                self.mpv.volume = float(max(0, min(100, int(action))))
-                if self.mpv.mute:
-                    self.mpv.mute = False
-            muted = bool(self.mpv.mute)
-            level = int(round(float(self.mpv.volume or 0)))
-        except Exception as e:
-            self._l.warning("Volume command '%s' failed: %s", action, e)
-            return None
-        if action != "mute":
-            _remember_volume(level)
-
-        response = {
-            "volume": f"{level}%",
-            "level": level,
-            "muted": muted,
-            "method": "mpv",
-        }
-        ipc.set_volume(response)
-        return response
-
-    # ------------------------------------------------------------ in-app menu
-
-    def _mpv_pid(self):
-        try:
-            return self.mpv.mpv_process.process.pid
-        except AttributeError:
-            return None
-
-    def _focus_video_window(self):
-        """Give the video window keyboard focus (Windows).
-
-        Escape, the arrows and the number keys are read by mpv, so the
-        window must own the keyboard; Windows does not hand focus to windows
-        opened by background processes, which every one of ours is.
-        """
-        if platform_compat.IS_WINDOWS and not os.environ.get("FS42_NO_FOCUS"):
-            platform_compat.focus_window_of_pid_soon(self._mpv_pid())
-
-    def _bind_menu_keys(self):
-        """Route keys pressed on the mpv window to the menu.
-
-        mpv owns the fullscreen window, so this is where a keyboard (or an IR
-        remote that presents as one) lands.  Escape opens the menu; while it is
-        open, navigation keys are forwarded over the state bus so the menu works
-        even if the window manager never hands the Qt window keyboard focus.
-        The callbacks run on the IPC thread, so they only push messages.
-        """
-        from fs42.menu.input import MPV_KEY_ACTIONS, Action
-
-        # mpv re-fires a held key at its autorepeat rate.  Navigation may
-        # repeat, but slowly; anything that opens, closes or activates must
-        # not, or one long press on Escape opens and closes the menu in a loop.
-        navigation = {Action.UP.value, Action.DOWN.value, Action.LEFT.value, Action.RIGHT.value,
-                      Action.PAGE_UP.value, Action.PAGE_DOWN.value}
-        last_fired = {}
-
-        def make(action):
-            def callback():
-                now = time.monotonic()
-                try:
-                    menu_open = bool(ipc.get_state(ipc.KEY_MENU_OPEN))
-                except Exception:
-                    menu_open = False
-                gap = 0.12 if (action in navigation and menu_open) else 0.35
-                if now - last_fired.get(action, 0.0) < gap:
-                    return
-                last_fired[action] = now
-                try:
-                    if menu_open:
-                        ipc.push(ipc.TOPIC_MENU_INPUT, {"action": action})
-                    elif action == Action.BACK.value:
-                        # Escape with no menu up: open it.
-                        ipc.push(ipc.TOPIC_PLAYER_CMD, {"command": "menu"})
-                    elif action in (Action.UP.value, Action.DOWN.value):
-                        # No menu: the arrow keys surf channels, like the
-                        # controller's D-pad.
-                        ipc.push(ipc.TOPIC_CHANNEL, {"command": "up" if action == Action.UP.value else "down"})
-                except Exception as e:
-                    self._l.debug("menu key forward failed: %s", e)
-            return callback
-
-        try:
-            for key, action in MPV_KEY_ACTIONS.items():
-                self.mpv.bind_key_press(key, make(action))
-        except Exception as e:
-            self._l.warning("Could not bind menu keys on mpv: %s", e)
-
-    def _load_portal_input(self):
-        """Let the web portal, drawn inside mpv in Game Mode, be clicked and typed into.
-
-        ``portal_input.lua`` stays idle until ``_set_portal_input(True)``.
-        """
-        self._portal_input = False
-        script = Path(__file__).parent / "menu" / "portal_input.lua"
-        if not script.is_file():
-            return
-        try:
-            self.mpv.command("load-script", str(script))
-            self.mpv.bind_event("client-message", self._on_client_message)
-        except Exception as e:
-            self._l.warning("Web portal input unavailable inside mpv: %s", e)
-
-    def _on_client_message(self, data):
-        """``script-message fs42-portal-input <json>`` from portal_input.lua."""
-        args = (data or {}).get("args") or []
-        if len(args) < 2 or args[0] != "fs42-portal-input":
-            return
-        try:
-            raw = json.loads(args[1])
-        except (TypeError, ValueError):
-            return
-        try:
-            ipc.push(ipc.TOPIC_MENU_INPUT, {"raw": raw})
-        except Exception as e:
-            self._l.debug("portal input forward failed: %s", e)
-
-    def _set_portal_input(self, on: bool):
-        if bool(on) == bool(getattr(self, "_portal_input", False)):
-            return
-        self._portal_input = bool(on)
-        try:
-            self.mpv.command("script-message", "fs42-portal", "on" if on else "off")
-        except Exception as e:
-            self._l.debug("Could not switch portal input %s: %s", "on" if on else "off", e)
-
-    def _start_gamepad(self):
-        try:
-            from fs42.menu.gamepad import GamepadReader
-
-            self._gamepad = GamepadReader()
-            self._gamepad.start()
-        except Exception as e:
-            self._l.warning("Gamepad support unavailable: %s", e)
-
-    def _restart_gamepad(self):
-        """Pick up a new button map (or a freshly enabled controller)."""
-        if self._gamepad is not None:
-            try:
-                self._gamepad.stop()
-            except Exception:
-                pass
-            self._gamepad = None
-        try:
-            from fs42.station_io import StationIO
-
-            config = StationIO().load_main_config() or {}
-        except Exception:
-            config = {}
-        if config.get("gamepad", StationManager().server_conf.get("gamepad")):
-            self._l.info("Restarting the gamepad reader")
-            self._start_gamepad()
-
-    def menu_is_open(self) -> bool:
-        return bool(self.menu_process is not None and self.menu_process.is_alive())
-
-    def open_menu(self):
-        if self.menu_is_open():
-            return
-        from fs42.menu.app import run_menu
-
-        self._l.info("Opening the channel menu")
-        ipc.set_state(ipc.KEY_MENU_OPEN, True)
-        ipc.set_state(ipc.KEY_INPUT_CAPTURE, False)
-        ipc.set_state(ipc.KEY_MENU_FRAME, None)
-        ipc.set_state(ipc.KEY_PORTAL_INPUT, False)
-        ipc.set_state(ipc.KEY_VIDEO_PID, self._mpv_pid())
-        self._menu_frame_serial = None
-        if self._menu_in_mpv():
-            width, height = self._osd_size()
-            self._l.info("Drawing the menu inside mpv (%dx%d)", width, height)
-            ipc.set_state(ipc.KEY_MENU_SURFACE, {"width": width, "height": height})
-        else:
-            ipc.set_state(ipc.KEY_MENU_SURFACE, None)
-        if StationManager().server_conf.get("menu_drop_fullscreen"):
-            try:
-                self.mpv.fs = False
-                self.mpv.ontop = False
-                self._menu_fullscreen_dropped = True
-            except Exception:
-                pass
-        self.menu_process = run_menu()
-
-    def close_menu(self):
-        """Called once the menu process has exited."""
-        if self.menu_process is not None:
-            try:
-                self.menu_process.join(timeout=0.5)
-            except Exception:
-                pass
-        self.menu_process = None
-        ipc.set_state(ipc.KEY_MENU_OPEN, False)
-        ipc.set_state(ipc.KEY_INPUT_CAPTURE, False)
-        if getattr(self, "_menu_frame_serial", None) is not None:
-            try:
-                self.mpv.command("overlay-remove", MENU_OVERLAY_ID)
-            except Exception:
-                pass
-        self._menu_frame_serial = None
-        ipc.set_state(ipc.KEY_MENU_SURFACE, None)
-        ipc.set_state(ipc.KEY_MENU_FRAME, None)
-        ipc.set_state(ipc.KEY_PORTAL_INPUT, False)
-        self._set_portal_input(False)
-        # A menu that was killed leaves its last frames behind.
-        paths.clear_frames()
-        self._focus_video_window()
-        if self._menu_fullscreen_dropped:
-            try:
-                self.mpv.fs = self._fullscreen
-            except Exception:
-                pass
-            self._menu_fullscreen_dropped = False
-
-    def poll_menu(self):
-        """Notice the menu closing.  Cheap enough for the 50ms wait loops."""
-        if self.menu_process is not None and not self.menu_process.is_alive():
-            self.close_menu()
-            return
-        if self.menu_process is not None:
-            self._show_menu_frame()
-            try:
-                self._set_portal_input(bool(ipc.get_state(ipc.KEY_PORTAL_INPUT)))
-            except Exception:
-                pass
-
-    def _menu_in_mpv(self) -> bool:
-        """Draw the menu inside the video window instead of as its own window.
-
-        "menu_render" in main_config.json: "mpv", "window", or "auto" (the
-        default: inside mpv under gamescope, where a second window would
-        never be shown over the video).
-        """
-        mode = str(StationManager().server_conf.get("menu_render") or "auto").lower()
-        if mode == "mpv":
-            return True
-        if mode == "window":
-            return False
-        from fs42 import gamescope
-
-        return gamescope.active()
-
-    def _osd_size(self):
-        try:
-            width, height = int(self.mpv.osd_width or 0), int(self.mpv.osd_height or 0)
-            if width > 0 and height > 0:
-                return width, height
-        except Exception:
-            pass
-        return 1280, 800
-
-    def _show_menu_frame(self):
-        """Hand the menu's latest off-screen frame to mpv."""
-        try:
-            frame = ipc.get_state(ipc.KEY_MENU_FRAME)
-        except Exception:
-            return
-        if not frame or frame.get("serial") == self._menu_frame_serial:
-            return
-        try:
-            self.mpv.command("overlay-add", MENU_OVERLAY_ID, 0, 0, frame["path"], 0, "bgra",
-                             int(frame["width"]), int(frame["height"]), int(frame["stride"]))
-            self._menu_frame_serial = frame.get("serial")
-        except Exception as e:
-            self._l.debug("Could not show the menu frame: %s", e)
 
     def reload_stations(self):
         """Re-read station configs written by the menu or the web console.
@@ -1174,15 +602,6 @@ class StationPlayer:
         except Exception as e:
             self._l.debug(f"Could not show stream down OSD: {e}")
 
-    def _close_mpv(self):
-        if getattr(self, "_mpv_closed", False):
-            return
-        self._mpv_closed = True
-        try:
-            self.mpv.terminate()
-        except Exception as e:
-            self._l.debug("mpv terminate raised: %s", e)
-
     def shutdown(self):
         self.current_playing_file_path = None
         if getattr(self, "_prewarmer", None) is not None:
@@ -1199,12 +618,7 @@ class StationPlayer:
                 pass
             self.osd = None
         self._close_mpv()
-        try:
-            from fs42 import video_effects
-
-            video_effects.cleanup_shader_files()
-        except Exception:
-            pass
+        self.cleanup_shaders()
         # Terminate any running web process
         if self.web_process and self.web_process.is_alive():
             self._l.info("Terminating web process")
@@ -1234,12 +648,7 @@ class StationPlayer:
         self._l.info("Terminating now playing overlay")
         self._close_now_playing()
 
-        if self.menu_is_open():
-            try:
-                self.menu_process.terminate()
-                self.menu_process.join(timeout=1)
-            except Exception:
-                pass
+        self.stop_menu()
         ipc.set_state(ipc.KEY_MENU_OPEN, False)
         if self._gamepad is not None:
             try:
@@ -1258,14 +667,14 @@ class StationPlayer:
         platform_compat.terminate_ipc_endpoint(getattr(self, "ipc_endpoint", None))
 
     def update_filters(self):
-        self.mpv.vf = self.reception.filter()
+        self.show_reception()
 
     def update_reception(self):
         if self.reception.is_perfect():
             return
         self.reception.improve()
         try:
-            self.mpv.vf = "" if self.reception.is_perfect() else self.reception.filter()
+            self.show_reception()
         except TimeoutError:
             self._l.warning("mpv did not respond to reception filter update")
 
@@ -1451,13 +860,6 @@ class StationPlayer:
             )
             return False
 
-    def _set_start(self, seconds):
-        """Where the next file mpv opens starts playing (None: the beginning)."""
-        try:
-            self.mpv.start = f"{float(seconds):.3f}" if seconds else "none"
-        except Exception as e:
-            self._l.debug("Could not set the start position: %s", e)
-
     def _seek_with_verify(self, file_path, offset_seconds, timeout_seconds,
                           tolerance=1.0, verify_window=2.0, retry_delay=0.2):
 
@@ -1501,91 +903,13 @@ class StationPlayer:
             f"playback may be starting from the wrong position"
         )
 
-    # ------------------------------------------------------------- intro
 
     INTRO_MAX_SECONDS = 60
-
-    def intro_path(self):
-        """The start-up video to play, or None.
-
-        "intro_video" in main_config.json: true (the default) plays the
-        bundled one, false skips it, and a path plays that file instead.
-        """
-        setting = StationManager().server_conf.get("intro_video", True)
-        if setting is False or setting in ("", "off", "none", "false"):
-            return None
-        if isinstance(setting, str) and setting.lower() not in ("true", "on", "default"):
-            path = paths.resolve_user_path(setting)
-            if path and os.path.exists(str(path)):
-                return str(path)
-            self._l.warning("intro_video %s not found; using the built-in intro", setting)
-        path = paths.resources("docs", "intro.mp4")
-        return str(path) if path.exists() else None
-
-    def play_intro(self):
-        """Play the start-up video once, before the first channel.
-
-        Any channel change or exit ends it early and is returned for the main
-        loop to act on; other commands (the menu, volume) are handled as
-        usual and the intro carries on.  Returns None when it simply ended.
-        """
-        path = self.intro_path()
-        if not path:
-            return None
-        self._l.info(f"Playing the intro {path}")
-        try:
-            self.mpv.vf = ""
-            self.mpv.loop_playlist = "no"
-            self.mpv.loop_file = "no"
-            from fs42 import picture
-
-            picture.apply_to_mpv(self.mpv, {"mode": "fit", "zoom": 1.0})
-            self._set_start(None)
-            self.mpv.command("playlist-clear")
-            self.mpv.play(path)
-        except Exception as e:
-            self._l.warning("Could not play the intro: %s", e)
-            return None
-
-        started = False
-        result = None
-        deadline = time.time() + self.INTRO_MAX_SECONDS
-        while time.time() < deadline:
-            try:
-                position = self.mpv.time_pos
-                idle = bool(self.mpv.idle_active)
-            except Exception:
-                position, idle = None, False
-            if position is not None:
-                started = True
-            elif started and idle:
-                break
-            elif not started and idle and time.time() > deadline - self.INTRO_MAX_SECONDS + 5:
-                self._l.warning("The intro did not start; skipping it")
-                break
-            response = self.input_check_fn()
-            if response:
-                if self.handle_runtime_command_outcome(response):
-                    continue
-                result = response
-                break
-            self.tick_osd()
-            time.sleep(0.05)
-
-        # The intro ends on static; cut straight to the channel like a tune
-        # rather than fading up from black.
-        self._startup_fade = False
-        try:
-            self.mpv.command("stop")
-        except Exception:
-            pass
-        self.update_filters()
-        return result
 
     def play_and_wait(self, file_path):
         self._l.info(f"Play and wait on file {file_path}")
         self._close_now_playing()
-        self.mpv.vf = ""
+        self.clear_picture_effects()
         if self._active_afx:
             self.mpv.command("af", "remove", self._active_afx)
             self._active_afx = None
@@ -1620,7 +944,7 @@ class StationPlayer:
     def play_break_in(self, file_path):
         self._l.info(f"Break-in with file {file_path}")
         self._close_now_playing()
-        self.mpv.vf = ""
+        self.clear_picture_effects()
         if self._active_afx:
             self.mpv.command("af", "remove", self._active_afx)
             self._active_afx = None
@@ -1721,7 +1045,7 @@ class StationPlayer:
 
         if vfx:
             if vfx in self.scramble_effects:
-                self.mpv.vf = self.scramble_effects[vfx]
+                self.show_scramble(vfx)
                 self.skip_reception_check = True
                 if vfx == "horizontal_line":
                     self.scrambler = HLScrambledVideoFilter()
@@ -1735,7 +1059,7 @@ class StationPlayer:
                 self._l.warning(f"Scrambler effect '{self.station_config['video_scramble_fx']}' does not exist.")
         else:
             self.skip_reception_check = False
-            self.mpv.vf = ""
+            self.clear_picture_effects(keep_reception=True)
             self.scrambler = None
 
         # Apply audio scramble filter if configured
@@ -1756,50 +1080,6 @@ class StationPlayer:
 
     def play_image(self, duration):
         pass
-
-    def _guide_alive(self):
-        return self.guide_process is not None and self.guide_process.is_alive()
-
-    def _start_guide_process(self, guide_config, hidden):
-        self.guide_queue = multiprocessing.Queue()
-        self.guide_process = multiprocessing.Process(
-            target=_guide_channel_runner(),
-            args=(guide_config, self.guide_queue, hidden),
-            name="fs42-guide",
-        )
-        self.guide_process.daemon = True
-        self.guide_process.start()
-
-    def warm_guide(self):
-        """Start the guide process hidden so tuning to it later is quick."""
-        if self._guide_alive():
-            return
-        guide_config = StationManager().guide_config
-        if not guide_config or guide_config.get("network_type") != "guide":
-            return
-        try:
-            self._start_guide_process(guide_config, hidden=True)
-            self._l.info("Guide channel process started in the background")
-        except Exception as e:
-            self._l.warning("Could not pre-start the guide channel: %s", e)
-
-    def _stop_guide_process(self):
-        if self.guide_process is None:
-            return
-        try:
-            if self.guide_queue is not None and self.guide_process.is_alive():
-                self.guide_queue.put(_guide_commands().exit_process)
-                self.guide_process.join(timeout=2)
-        except Exception:
-            pass
-        try:
-            if self.guide_process.is_alive():
-                self.guide_process.terminate()
-                self.guide_process.join(timeout=1)
-        except Exception:
-            pass
-        self.guide_process = None
-        self.guide_queue = None
 
     def show_guide(self, guide_config):
         # Reuse the warm process when there is one; otherwise start it now.
@@ -1887,7 +1167,6 @@ class StationPlayer:
                 return response
 
         return PlayerOutcome(PlayerState.SUCCESS)
-
 
     def stop_player(self):
         try:
@@ -2084,7 +1363,7 @@ class StationPlayer:
                         else:
                             if self.scrambler:
                                 try:
-                                    self.mpv.vf = self.scrambler.update_filter()
+                                    self.update_scramble()
                                 except TimeoutError:
                                     self._l.warning("mpv did not respond to scrambler filter update")
 
@@ -2100,7 +1379,7 @@ class StationPlayer:
                             if not self.skip_reception_check:
                                 try:
                                     # Use fade filter: fade out to black over remaining time
-                                    self.mpv.vf = f"fade=t=out:st=0:d={time_remaining}"
+                                    self.show_fade_out(time_remaining)
                                 except Exception as e:
                                     self._l.debug(f"Could not set video fade filter: {e}")
 
@@ -2143,6 +1422,7 @@ class StationPlayer:
                         else:
                             # debounce time
                             self.tick_osd()
+                            self._tick_fade()
                             time.sleep(0.05)
                             response = self.input_check_fn()
                             if response:

@@ -359,7 +359,22 @@
         "boolean"
       ],
       "default": "auto",
-      "description": "Video decoding: auto (on the graphics card where it is safe, falling back to software), no (software only), or any value mpv's --hwdec accepts, such as auto-safe."
+      "description": "Video decoding: auto (on the graphics card where it is safe, falling back to software), copy (on the graphics card, frames copied back to memory), no (software only), or any value mpv's --hwdec accepts, such as auto-safe."
+    },
+    "signal_effects": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "gpu",
+        "cpu"
+      ],
+      "default": "auto",
+      "description": "Where the tune-in static and scrambled-channel effects are drawn: auto (graphics card shaders when mpv has a GPU renderer), gpu (always shaders), cpu (upstream's ffmpeg filters)."
+    },
+    "menu_warm": {
+      "type": "boolean",
+      "default": true,
+      "description": "Keep a hidden menu process running so the menu opens at once (uses about 60 MB of memory). false starts the menu when it is asked for."
     },
     "mpv_options": {
       "type": "object",

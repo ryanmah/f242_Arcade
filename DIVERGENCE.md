@@ -26,7 +26,9 @@ upstream files are one-line substitutions wherever possible.
 | `fs42/fs42_server/overlay_static.py` | Serves bundled and user-supplied web assets from one mount. |
 | `fs42/menu/` | The on-screen channel menu (Escape): a Qt window in its own process, driven by keyboard, the phone remote's D-pad, or a gamepad, all through the state bus. Drawn as a VCR on-screen display with the bundled VCR OSD Mono font (`fs42/menu/fonts/`). Includes the *Add input* controller-mapping page and *Open web portal* / *Close FieldStation42* entries. |
 | `fs42/menu/portal.py`, `fs42/menu/portal_input.lua` | *Open web portal* shows the web console inside the TV window (QtWebEngine). In Game Mode it is drawn into mpv like the menu, and the Lua script forwards mouse, touch and typing from mpv's window. |
-| `fs42/mpv_setup.py` | The mpv options that depend on the machine: hardware decoding (`"hwdec"`) and the `"mpv_options"` passthrough. |
+| `fs42/mpv_setup.py` | The mpv options that depend on the machine: hardware decoding (`"hwdec"`), where the signal effects run (`"signal_effects"`) and the `"mpv_options"` passthrough. |
+| `fs42/player/` | The fork's additions to the player, as mixins of `StationPlayer`, so `fs42/station_player.py` stays close to upstream's and merges cleanly: `mpv_host.py` (starting mpv, crash handling, volume, OSD), `menu_host.py` (the menu process and its frames), `effects_host.py` (picture effects), `guide_host.py`, `intro.py`, `outcome.py`. |
+| `fs42/player/signal_shaders.py`, `fs42/player/shaders.py` | The tune-in static and the twelve `video_scramble_fx` effects as mpv GLSL shaders, and the one owner of mpv's shader list (signal effect first, CRT look second). |
 | `fs42/build_jobs.py` | Catalog/schedule jobs shared by the web console's build endpoints and the menu. |
 | `packaging/menu_e2e.py` | Drives the menu over HTTP against a live player and checks what the player did. |
 | `packaging/` | PyInstaller spec, runtime hook, binary fetcher, smoke tests. |
@@ -47,7 +49,7 @@ upstream files are one-line substitutions wherever possible.
 | `fs42/remote/` | A second FastAPI app duplicating the web remote already served at `/remote`. Nothing imported it. |
 | `fs42/diagchannel/` | Imported by nothing. |
 | `fs42/osd/render.py`, `fs42/osd/logo_display.py` | The GLFW/OpenGL renderer, replaced by mpv overlays. |
-| `fs42/osd/rating_display.py`, `fs42/osd/stream_artwork_display.py`, `fs42/osd/osd_layout.py`, `fs42/stream_agent.py` | Upstream's Qt OSD elements (content-rating bug, stream artwork) and the agent that feeds them. They hang off upstream's `osd/main.py`, which this fork replaces with the mpv backend, so nothing reached them. Port them to `fs42/osd/backends/mpv_osd.py` if those overlays are wanted. |
+| `fs42/osd/rating_display.py`, `fs42/osd/stream_artwork_display.py`, `fs42/osd/osd_layout.py` | Upstream's Qt OSD elements. The content-rating badge and stream artwork are drawn by `fs42/osd/backends/mpv_osd.py` instead (`_RatingElement`, `_StreamArtElement`), from the same `osd.json` entries and settings. `fs42/stream_agent.py` is kept, adapted: see the 1.2 notes. |
 | the `ffmpeg` binary, `moviepy`, `numpy` | Only `ffprobe` is used at run time; upstream dropped moviepy and black-frame detection, and the menu's CRT tiles no longer need numpy. Together about 220MB installed. |
 | `plugins/` in the data folder | Existed for the QtWebEngine add-on, which is bundled now. Folders there are no longer put on the import path. |
 | `install/systemd/fs42-cable-box.service.template`, `fs42-remote-controller.service.template` | Follow the Pi support. |
@@ -173,3 +175,48 @@ These are upstream bugs found while porting, worth reporting back:
   every block of every schedule) any more.
 - **Menu frames for mpv** (Game Mode) are written to `/dev/shm`, compared in
   place, and checked less often while nothing changes.
+
+## Notes from 1.2
+
+- **`station_player.py` is upstream's file again, plus calls.** Everything
+  the fork added to the player lives in `fs42/player/`. When a merge touches
+  a place where upstream sets `self.mpv.vf`, the fork's side is a call into
+  `EffectsHostMixin` (`show_reception`, `show_scramble`, `update_scramble`,
+  `show_fade_out`, `clear_picture_effects`); a test fails if a direct `vf`
+  assignment comes back.
+- **Signal effects on the GPU.** Upstream's `noise`/`scroll`/`geq` filters
+  run on the CPU and need the decoded picture in system memory. Here they are
+  shaders whenever mpv draws with `vo=gpu` or `vo=gpu-next`, which also lets
+  hardware-decoded frames stay on the graphics card (`hwdec` lists the
+  zero-copy methods first, then the copy ones). Upstream's filters remain for
+  any other video output, for a station's own `station_fx` string (the
+  player switches decoding to its copy form first), when mpv refuses a
+  shader, and behind `"signal_effects": "cpu"`.
+- **The fade at the end of a clipped programme** is a ramp of mpv's
+  `brightness` on the GPU path. Upstream's `fade=t=out:st=0` filter, inserted
+  mid-file, is past its end time at once, so it cuts to black; the CPU path
+  still does that.
+- **Software OpenGL is not a test of `vo=gpu`.** Under llvmpipe (Xvfb, CI)
+  `vo=gpu` with its default `lanczos` scaler comes up black about half the
+  time with no shaders loaded at all; `--scale=bilinear` avoids it. It looks
+  like a shader problem and is not one.
+- **The warm menu.** The player keeps one menu process running hidden
+  (`fs42.menu.app._Host`): a thread waits on a pipe from the player, so it
+  uses no CPU, and opening the menu is building a window (about 20 ms)
+  rather than starting Qt. "Menu open" on the player side is therefore the
+  `KEY_MENU_OPEN` state, not whether the process is alive. The process exits
+  after the web portal has been used and is replaced. `"menu_warm": false`
+  restores a process per visit.
+- **`StreamAgent`** is a thread in the player, started only when `osd.json`
+  has a `StreamArtworkDisplay`. It reads the status from the state bus
+  instead of `runtime/play_status.socket`, keeps its result in memory and on
+  the bus (`ipc.KEY_STREAM_METADATA`; mirrored to
+  `runtime/stream_metadata.socket` where the legacy files are on), and puts
+  artwork in the cache folder. The fetching and parsing code is upstream's.
+- **`main_config.json` keys must be listed** in
+  `StationManager.load_main_config` to reach the player. 1.1.1 added `hwdec`
+  and `mpv_options` to the schema and the docs but not to that list, so they
+  did nothing until 1.2.
+- **Overlay positions are window pixels.** `overlay-add` is not scaled with
+  the video; logos used the video's resolution and were misplaced on
+  anything but a screen-sized video.

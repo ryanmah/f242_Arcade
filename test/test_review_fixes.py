@@ -66,6 +66,9 @@ def test_hwdec_defaults_to_safe_copy_decoding_per_platform():
     assert mpv_setup.hwdec_value({}, "linux") == "vaapi-copy,nvdec-copy"
     assert mpv_setup.hwdec_value({"hwdec": "auto"}, "win32") == "d3d11va-copy,nvdec-copy"
     assert mpv_setup.hwdec_value({"hwdec": True}, "freebsd14") == "auto-copy-safe"
+    # Zero-copy only when asked for, and never for the "copy" keyword.
+    assert mpv_setup.hwdec_value({}, "linux", zero_copy=True) == "vaapi,nvdec,vaapi-copy,nvdec-copy"
+    assert mpv_setup.hwdec_value({"hwdec": "copy"}, "win32", zero_copy=True) == "d3d11va-copy,nvdec-copy"
 
 
 def test_hwdec_can_be_switched_off_or_set_by_hand():
@@ -237,7 +240,7 @@ def test_nothing_ships_that_nothing_uses():
     for gone in ("moviepy", "numpy", "imageio"):
         assert f"\n{gone}" not in lock
     for path in ("fs42/pi", "fs42/remote", "fs42/pico", "fs42/diagchannel", "fs42/command_input.py",
-                 "fs42/osd/logo_display.py", "fs42/stream_agent.py"):
+                 "fs42/osd/logo_display.py", "fs42/osd/rating_display.py"):
         assert not (ROOT / path).exists(), path
 
 
