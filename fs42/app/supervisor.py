@@ -144,6 +144,23 @@ class Child:
         # A player that crashed must not leave its mpv running under the
         # one that replaces it.
         self.reap_group()
+        self.reap_video()
+
+    def reap_video(self):
+        """Stop the mpv a dead player left behind.
+
+        POSIX children are covered by reap_group; this is for Windows, where
+        a player that crashes or is killed leaves mpv fullscreen and on top.
+        The player records its mpv's process id on the state bus.
+        """
+        if self.role != "player":
+            return
+        try:
+            pid = ipc.get_state(ipc.KEY_VIDEO_PID)
+        except Exception:
+            return
+        if pid and platform_compat.kill_stray(pid, "mpv"):
+            _l.warning("Stopped the mpv (pid %s) the player left behind", pid)
 
     def should_restart(self, code) -> bool:
         if self.stopped or self.restart == "never":
@@ -182,6 +199,7 @@ class Child:
         except Exception as e:
             _l.debug("Error stopping %s: %s", self.role, e)
         self.reap_group(timeout)
+        self.reap_video()
 
 
 class Supervisor:
@@ -205,6 +223,10 @@ class Supervisor:
     def _preflight(self) -> bool:
         paths.first_run_seed()
         ipc.init_db()
+        try:
+            self._evict_previous_run()
+        except Exception as e:
+            _l.debug("Start-up clean-up skipped: %s", e)
         ipc.clear_shutdown()
 
         mpv = paths.bin_path("mpv")
@@ -236,6 +258,36 @@ class Supervisor:
                 paths.confs("examples"),
             )
         return True
+
+    def _evict_previous_run(self, patience=6.0):
+        """Wind down whatever a previous run left behind.
+
+        A supervisor that is killed outright (Task Manager, a crash, Steam
+        force-closing the game) cannot stop its children: the player keeps
+        the screen, the web console keeps the port.  They still listen to
+        the state bus, so ask them to leave, give them a moment, and stop
+        the old mpv ourselves if it is somehow still there.
+        """
+        def alive(pid):
+            try:
+                return bool(pid) and platform_compat.pid_alive(int(pid))
+            except (TypeError, ValueError):
+                return False
+
+        player = ipc.get_state(ipc.KEY_PLAYER_PID)
+        video = ipc.get_state(ipc.KEY_VIDEO_PID)
+        if alive(player) or alive(video):
+            _l.warning("The previous run did not shut down cleanly; stopping what it left behind")
+            ipc.request_shutdown("previous run")
+            deadline = time.monotonic() + patience
+            while time.monotonic() < deadline and alive(player):
+                time.sleep(0.2)
+            time.sleep(0.5)          # the old web console lets go of its port
+        if video and platform_compat.kill_stray(video, "mpv"):
+            _l.warning("Stopped an mpv (pid %s) left over from the previous run", video)
+        ipc.set_state(ipc.KEY_VIDEO_PID, None)
+        ipc.set_state(ipc.KEY_PLAYER_PID, None)
+        paths.clear_frames()
 
     def _server_port(self):
         try:
@@ -377,5 +429,7 @@ class Supervisor:
 
         for child in self.children:
             child.stop()
+        ipc.set_state(ipc.KEY_PLAYER_PID, None)
+        ipc.set_state(ipc.KEY_VIDEO_PID, None)
         ipc.set_status({"status": "stopped", "network_name": "", "channel_number": -1})
         _l.info("Shutdown complete.")

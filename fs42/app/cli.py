@@ -43,11 +43,11 @@ _SUBCOMMANDS = {
 
 
 def _prepare_environment():
-    """Make bundled helper binaries and optional plugins discoverable.
+    """Make the bundled helper binaries discoverable.
 
     Prepending the bundled bin directory to PATH means anything that shells
-    out by bare name (moviepy, and any user script) finds our copies of mpv
-    and ffmpeg rather than depending on a system install.
+    out by bare name (a user's "executable" channel, say) finds our copies of
+    mpv and ffprobe rather than depending on a system install.
     """
     from fs42 import paths
 
@@ -59,16 +59,6 @@ def _prepare_environment():
                 os.add_dll_directory(str(bin_dir))
             except OSError:
                 pass
-        ffmpeg = paths.bin_dir() / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
-        if ffmpeg.exists():
-            os.environ.setdefault("IMAGEIO_FFMPEG_EXE", str(ffmpeg))
-
-    # Optional add-on packages unpacked into the data folder's plugins/.
-    plugins = paths.data("plugins")
-    if plugins.is_dir():
-        for entry in sorted(plugins.iterdir()):
-            if entry.is_dir() and str(entry) not in sys.path:
-                sys.path.insert(0, str(entry))
 
 
 def _configure_logging(args):

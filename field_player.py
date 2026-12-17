@@ -6,13 +6,12 @@ import datetime
 import json
 import logging
 import os
-import shelve
+import threading
 
 from fs42 import ipc
 from fs42 import paths
 from fs42 import platform_compat
-from fs42.liquid_manager import LiquidManager
-from fs42.station_manager import StationManager, StationConfigError
+from fs42.station_manager import StationManager
 from fs42.timings import MIN_1, DAYS
 from fs42.station_player import (
     StationPlayer,
@@ -34,9 +33,6 @@ logging.basicConfig(
 )
 
 
-STATE_FILE = "runtime/player_state.json"
-# pre-JSON state file - read once to migrate, then left in place so a git rollback still works
-LEGACY_STATE_SHELVE = "runtime/player_state.bin"
 api_commands_queue: multiprocessing.Queue = None
 _exit_requested = False
 
@@ -45,6 +41,22 @@ def request_exit():
     """Ask the main loop to wind down at its next safe point."""
     global _exit_requested
     _exit_requested = True
+
+
+MPV_CRASH_EXIT_CODE = 75
+MPV_CRASH_GRACE_SECONDS = 15.0
+
+
+def on_mpv_crash():
+    """mpv died under us: leave, so the supervisor starts a fresh player.
+
+    The orderly way first.  A call into the dead mpv can block for a long
+    time though, so a timer makes sure this process really does go.
+    """
+    request_exit()
+    timer = threading.Timer(MPV_CRASH_GRACE_SECONDS, lambda: os._exit(MPV_CRASH_EXIT_CODE))
+    timer.daemon = True
+    timer.start()
 
 def _handle_player_command(q_message):
     """Interpret one command aimed at the player.
@@ -127,41 +139,6 @@ def _handle_player_command(q_message):
                 )
     return None
 
-
-
-def _read_legacy_channel_index():
-    _l = logging.getLogger("PlayerState")
-    try:
-        with shelve.open(LEGACY_STATE_SHELVE, flag="r") as s:
-            channel_index = s.get("channel_index", 0)
-        _l.info(f"Migrated saved channel from {LEGACY_STATE_SHELVE} to {STATE_FILE}")
-        return channel_index
-    except Exception as e:
-        _l.warning(f"Could not read old player state {LEGACY_STATE_SHELVE} ({e}) - starting on the first channel")
-        return 0
-
-
-def load_channel_index():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE) as f:
-                channel_index = json.load(f).get("channel_index", 0)
-        except Exception as e:
-            logging.getLogger("PlayerState").warning(f"Could not read {STATE_FILE} ({e}) - starting on the first channel")
-            channel_index = 0
-    elif os.path.exists(LEGACY_STATE_SHELVE):
-        channel_index = _read_legacy_channel_index()
-        save_channel_index(channel_index)
-    else:
-        channel_index = 0
-    return channel_index if isinstance(channel_index, int) else 0
-
-
-def save_channel_index(channel_index):
-    tmp_path = STATE_FILE + ".tmp"
-    with open(tmp_path, "w") as f:
-        json.dump({"channel_index": channel_index}, f)
-    os.replace(tmp_path, STATE_FILE)
 
 
 def input_check():
@@ -247,6 +224,24 @@ def standby_image_for(channel_conf):
     )
 
 
+def next_visible_channel(stations, index, step):
+    """The next station up (step +1) or down (-1) that is not hidden.
+
+    Stays put when there is nowhere to go.  Upstream looped until it found a
+    visible station, which never ends once every station is hidden - and
+    hiding a channel is one click on the menu.
+    """
+    count = len(stations)
+    if not count:
+        return 0
+    candidate = index
+    for _ in range(count):
+        candidate = (candidate + step) % count
+        if not stations[candidate].get("hidden"):
+            return candidate
+    return index % count
+
+
 def wait_for_input(seconds):
     deadline = time.time() + seconds
     while time.time() < deadline:
@@ -280,16 +275,19 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
             channel_index = ipc.get_state(ipc.KEY_CHANNEL_INDEX, 0)
     else:
         channel_index = manager.index_from_channel(start_channel_config)
-        if not channel_index:
+        if channel_index is None:
             logger.error(f"Start channel specified as {start_channel_config} in main_config.json, but station doesn't exist.")
-            logger.warning(f"Attempting fallback to the first channel")
+            logger.warning("Attempting fallback to the first channel")
             channel_index = 0
 
-    if channel_index >= len(manager.stations):
-        logger.warning("Saved channel index %d is out of range, resetting to 0", channel_index)
+    # The saved index comes from the state database; never trust its type.
+    if not isinstance(channel_index, int) or isinstance(channel_index, bool) \
+            or not 0 <= channel_index < max(1, len(manager.stations)):
+        logger.warning("Saved channel index %r is not usable, resetting to 0", channel_index)
         channel_index = 0
 
     first_station = manager.stations[channel_index] if not no_channels else NO_CHANNELS_STATION
+    StationPlayer.on_mpv_crash = staticmethod(on_mpv_crash)
     player = StationPlayer(first_station, input_check)
     if schedule_lock:
         player.schedule_lock = schedule_lock
@@ -403,6 +401,12 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
             # Cache stations to prevent race conditions during reload
             station_cache = manager.stations
             stations_len = len(station_cache)
+            if not stations_len:
+                # Every station was deleted under us; the reload branch
+                # knows how to wait for a new one.
+                player_state = PlayerOutcome(PlayerState.RELOAD_STATIONS)
+                skip_play = True
+                continue
             #if we got anything, we'll tune up one channel
             tune_up = True
             # get the json payload
@@ -436,15 +440,7 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
                         elif as_obj["command"] == "down":
                             tune_up = False
                             logger.debug("Got channel down command")
-                            found = False
-                            while not found:
-                                channel_index -= 1
-                                
-                                if channel_index < 0:
-                                    channel_index = stations_len-1
-                                if not station_cache[channel_index]["hidden"]:
-                                    found = True
-
+                            channel_index = next_visible_channel(station_cache, channel_index, -1)
 
                 except Exception as e:
                     logger.exception(e)
@@ -454,11 +450,9 @@ def main_loop(transition_fn, shutdown_queue=None, api_proc=None, schedule_lock=N
 
             if tune_up:
                 logger.info("Starting channel change")
-                found = False
-                while not found:
-                    channel_index += 1
-                    channel_index = channel_index if channel_index < stations_len else 0
-                    found = not station_cache[channel_index]["hidden"]
+                channel_index = next_visible_channel(station_cache, channel_index, +1)
+            if not 0 <= channel_index < stations_len:
+                channel_index = 0
 
             # save the player state
             ipc.set_state(ipc.KEY_CHANNEL_INDEX, channel_index)

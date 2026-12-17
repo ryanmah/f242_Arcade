@@ -7,9 +7,8 @@ Runs in CI on both platforms.  Everything happens under a throwaway
     python packaging/smoke_test.py dist/FieldStation42/FieldStation42
     python packaging/smoke_test.py --source          # test the checkout instead
 
-The catalog-rebuild case is the highest-value one: it exercises ffprobe,
-moviepy and sqlite together, which is where a frozen build usually first
-falls over.
+The catalog-rebuild case is the highest-value one: it exercises ffprobe and
+sqlite together, which is where a frozen build usually first falls over.
 """
 
 import argparse
@@ -122,7 +121,7 @@ def test_first_run_seeding(runner):
 
 
 def test_catalog_build(runner):
-    """ffprobe + moviepy + sqlite, all under the build."""
+    """ffprobe + sqlite, all under the build."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return "SKIP: ffmpeg not on PATH, cannot generate test media"

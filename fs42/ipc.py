@@ -70,6 +70,9 @@ KEY_MENU_SURFACE = "menu_surface"
 # when it closes - the menu is the foreground app at that moment, so on
 # Windows it may; the player in the background may not.
 KEY_VIDEO_PID = "video_pid"
+# The player process itself: the menu leaves when it is gone, and the
+# supervisor knows whose mpv to clean up after a crash.
+KEY_PLAYER_PID = "player_pid"
 KEY_MENU_FRAME = "menu_frame"
 # True while the menu shows the web portal inside mpv: the player's
 # portal_input.lua then forwards mouse, touch and typing from mpv's window as
@@ -312,6 +315,18 @@ def push(topic: str, payload: dict):
 def pop(topic: str, consumer: str = "default"):
     """Atomically claim the oldest unclaimed event on a topic."""
     connection = _connect()
+    try:
+        # Nearly every call finds nothing (each consumer polls ~20 times a
+        # second).  A plain read answers that without taking the database's
+        # write lock, so idle pollers never queue behind one another.
+        waiting = connection.execute(
+            "SELECT 1 FROM events WHERE topic = ? AND claimed_by IS NULL LIMIT 1", (topic,)
+        ).fetchone()
+    except sqlite3.Error as e:
+        _l.debug("Could not check %s events: %s", topic, e)
+        return None
+    if waiting is None:
+        return _pop_legacy(topic)
     try:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(

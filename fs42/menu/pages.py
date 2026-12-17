@@ -11,11 +11,11 @@ import os
 import socket
 import threading
 import webbrowser
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, QRectF, Qt, QThread, Signal, QTimer
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PySide6.QtCore import QObject, QRect, Qt, QThread, Signal, QTimer
+from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import QLineEdit, QSpinBox, QWidget, QFileDialog
 
 from fs42 import ipc, paths
@@ -263,29 +263,6 @@ class ListPage(QWidget):
 
 
 # ============================================================ data helpers
-
-def _station_summary(station):
-    from fs42.catalog_api import CatalogAPI
-    from fs42.liquid_manager import LiquidManager
-
-    parts = []
-    if station.get("_has_catalog"):
-        try:
-            summary = CatalogAPI.get_summary(station)
-            parts.append(f"{summary.get('entry_count', 0)} clips")
-        except Exception:
-            parts.append("no catalog")
-    if station.get("_has_schedule"):
-        try:
-            summary = LiquidManager().get_summary_json(network_name=station["network_name"])
-            end = summary.get("end")
-            parts.append(f"sched to {end[:10]}" if end else "no schedule")
-        except Exception:
-            parts.append("no schedule")
-    if station.get("hidden"):
-        parts.append("hidden")
-    return " · ".join(parts)
-
 
 def _station_summaries() -> dict:
     """name -> "142 clips · sched to 2026-10-01", read with two SQL queries.
@@ -779,7 +756,7 @@ class StationDetailPage(ListPage):
             Row("Show in channel list" if hidden else "Hide from channel list", checked=not hidden, action=self._toggle_hidden),
         ]
         if station.get("_has_catalog"):
-            rows.append(Row("Rebuild catalog", value=_station_summary(station), action=lambda: self.window.push(ProgressPage(self.window, f"Rebuilding {self.network_name}", lambda log: _jobs().rebuild_catalog(self.network_name, log), reload_stations=True))))
+            rows.append(Row("Rebuild catalog", value=_station_summaries().get(self.network_name, ""), action=lambda: self.window.push(ProgressPage(self.window, f"Rebuilding {self.network_name}", lambda log: _jobs().rebuild_catalog(self.network_name, log), reload_stations=True))))
         if station.get("_has_schedule"):
             rows.append(Row("Add a month to the schedule", action=lambda: self.window.push(ProgressPage(self.window, f"Scheduling {self.network_name}", lambda log: _jobs().add_schedule_time("month", self.network_name, log)))))
             rows.append(Row("Reset the schedule", action=lambda: self.window.push(ProgressPage(self.window, f"Resetting {self.network_name}", lambda log: _jobs().reset_schedule(self.network_name, log)))))

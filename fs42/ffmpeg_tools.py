@@ -13,7 +13,6 @@ preferred over whatever happens to be on PATH.
 
 import json
 import logging
-import re
 
 from fs42 import paths
 from fs42 import platform_compat
@@ -102,32 +101,3 @@ def probe_chapters(path, timeout=60) -> list:
         return json.loads(result.stdout or "{}").get("chapters", [])
     except ValueError:
         return []
-
-
-_BLACKDETECT = re.compile(
-    r"black_start:(?P<start>[\d.]+)\s+black_end:(?P<end>[\d.]+)\s+black_duration:(?P<duration>[\d.]+)"
-)
-
-
-def detect_black_frames(path, min_duration=0.05, pixel_threshold=0.10, ratio_threshold=0.98, timeout=None):
-    """Return the midpoint (seconds) of every detected black segment.
-
-    Equivalent to the ffmpeg-python filter graph upstream built, but shelled
-    directly so the console window can be suppressed.
-    """
-    command = [
-        _tool("ffmpeg"),
-        "-hide_banner",
-        "-nostdin",
-        "-i", str(path),
-        "-vf", f"blackdetect=d={min_duration}:pix_th={pixel_threshold}:pic_th={ratio_threshold}",
-        "-f", "null",
-        "-",
-    ]
-    result = platform_compat.run_hidden(command, timeout=timeout)
-    midpoints = []
-    for match in _BLACKDETECT.finditer(result.stderr or ""):
-        start = float(match.group("start"))
-        end = float(match.group("end"))
-        midpoints.append((start + end) / 2)
-    return midpoints

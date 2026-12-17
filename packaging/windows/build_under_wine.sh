@@ -14,13 +14,12 @@
 #   WINEPREFIX=/opt/winbuild/prefix32 WINEARCH=win32 xvfb-run -a wine innosetup.exe /VERYSILENT /ALLUSERS "/DIR=C:\InnoSetup"
 #   # Windows wheels, fetched with the Linux pip and installed offline:
 #   pip download -d wheels --platform win_amd64 --python-version 3.11 --only-binary=:all: \
-#       -r install/requirements.txt "pyinstaller>=6.6" colorama pywin32-ctypes pefile "numpy==1.26.4"
+#       -r install/requirements.txt "pyinstaller>=6.6" colorama pywin32-ctypes pefile
 #   WINEPREFIX=/opt/winbuild/prefix /usr/lib/wine/wine64 python/python.exe -m pip install --no-index --find-links wheels \
-#       -r install/requirements.txt "pyinstaller>=6.6" "numpy==1.26.4"
+#       -r install/requirements.txt "pyinstaller>=6.6"
 #
-# numpy 2.x needs a ucrtbase function Wine 9 lacks (crealf); 1.26 is fine and
-# moviepy accepts it.  Wine's Python refuses to start with stdin/stdout on
-# plain files, hence the `echo |` and `| cat` below.
+# Wine's Python refuses to start with stdin/stdout on plain files, hence the
+# `echo |` and `| cat` below.
 #
 # Then, from the repository root, with packaging/vendor/windows-x64 fetched:
 #   sh packaging/windows/build_under_wine.sh [version] [--split]

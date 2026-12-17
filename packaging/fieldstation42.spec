@@ -21,7 +21,7 @@ import os
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 # ---------------------------------------------------------------- arguments
 
@@ -89,7 +89,7 @@ if (ROOT / "docs" / "logo_images").is_dir():
 
 # Package data that would otherwise be missed: jsonschema ships its
 # metaschemas as data files, and StationIO.load_schema fails without them.
-for package in ("jsonschema", "jsonschema_specifications", "referencing", "textual", "mutagen", "moviepy", "proglog"):
+for package in ("jsonschema", "jsonschema_specifications", "referencing", "textual", "mutagen"):
     try:
         datas += collect_data_files(package)
     except Exception:
@@ -99,7 +99,6 @@ for package in ("jsonschema", "jsonschema_specifications", "referencing", "textu
 
 binaries = []
 vendor = PACKAGING / "vendor" / PLATFORM
-HAVE_VENDORED_FFMPEG = False
 if vendor.is_dir():
     # Everything fetch_binaries.py produced goes in verbatim, as data rather
     # than as "binaries": PyInstaller would otherwise try to trace the
@@ -107,12 +106,15 @@ if vendor.is_dir():
     # AppDir (symlinks included - PyInstaller 6 preserves them) with a shell
     # wrapper in front of it.
     for entry in vendor.iterdir():
+        if entry.stem == "ffmpeg":
+            # Only ffprobe is used at run time (durations and chapters).
+            # The ffmpeg binary itself went with upstream's black-frame
+            # detection; leaving it out saves ~180MB installed.
+            continue
         if entry.is_dir():
             datas.append((str(entry), f"bin/{PLATFORM}/{entry.name}"))
         else:
             datas.append((str(entry), f"bin/{PLATFORM}"))
-        if entry.stem in ("ffmpeg", "ffprobe"):
-            HAVE_VENDORED_FFMPEG = True
     print(f"[fs42] bundling vendored binaries from {vendor}")
 else:
     print(f"[fs42] no vendored binaries for {PLATFORM}; the build will rely on mpv/ffprobe from the system")
@@ -142,15 +144,6 @@ if PLATFORM.startswith("linux"):
                     datas.append((_chk, "."))
             print(f"[fs42] bundling NSS modules from {_dir}")
             break
-
-# imageio-ffmpeg ships its own ~75MB ffmpeg for moviepy.  Only bundle it when
-# we are not already shipping one.
-if not HAVE_VENDORED_FFMPEG:
-    try:
-        binaries += collect_dynamic_libs("imageio_ffmpeg")
-        datas += collect_data_files("imageio_ffmpeg", include_py_files=False)
-    except Exception:
-        pass
 
 # ----------------------------------------------------------- hidden imports
 
@@ -202,6 +195,13 @@ excludes = [
     # The GLFW on-screen display is gone.
     "glfw",
     "OpenGL",
+    # Nothing imports these any more (moviepy went upstream; the menu's CRT
+    # tiles are built without numpy), but Pillow references numpy optionally
+    # and a build machine may still have them installed.
+    "numpy",
+    "moviepy",
+    "imageio",
+    "imageio_ffmpeg",
     # QML flavour of QtWebEngine; the portal uses the widgets one.
     "PySide6.QtWebEngineQuick",
     # Qt modules nothing here uses; worth ~100MB on their own.

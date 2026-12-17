@@ -22,7 +22,7 @@ PLAYER_POLL_MS = 1000
 
 def _build_window():
     from PySide6.QtCore import Qt, QTimer
-    from PySide6.QtGui import QColor, QPainter
+    from PySide6.QtGui import QPainter
     from PySide6.QtWidgets import QApplication, QWidget
 
     from fs42.menu import theme
@@ -181,6 +181,8 @@ def _build_window():
                 message = ipc.pop(ipc.TOPIC_MENU_INPUT, "menu")
                 if not message:
                     break
+                if self.mpv_surface is not None:
+                    self.mpv_surface.wake()
                 if message.get("raw") and self.portal is not None:
                     self.portal.inject(message["raw"])
                     continue
@@ -192,6 +194,16 @@ def _build_window():
             # If the player went away (or asked everything to stop), so do we.
             if ipc.shutdown_requested():
                 self.close_menu()
+                return
+            from fs42 import platform_compat
+
+            try:
+                player = ipc.get_state(ipc.KEY_PLAYER_PID)
+            except Exception:
+                player = None
+            if player and not platform_compat.pid_alive(int(player)):
+                _l.info("The player is gone; closing the menu")
+                QApplication.quit()
 
         # --------------------------------------------------------- painting
 
@@ -247,6 +259,9 @@ class _MpvSurface:
     """
 
     INTERVAL_MS = 60
+    # Nothing has changed for a while: look less often until something does.
+    IDLE_INTERVAL_MS = 240
+    IDLE_AFTER_TICKS = 25
 
     def __init__(self, window, width, height):
         import os
@@ -256,17 +271,18 @@ class _MpvSurface:
         self.window = window
         self.width = width
         self.height = height
-        folder = paths.cache()
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = paths.frame_dir()
         self.files = [folder / f"menu-frame-{os.getpid()}-{i}.bgra" for i in (0, 1)]
         self.turn = 0
         self.serial = 0
-        self.last = None
+        self.last = None            # the frame mpv is showing
+        self.quiet_ticks = 0
         self.timer = QTimer(window)
         self.timer.timeout.connect(self.publish)
         self.timer.start(self.INTERVAL_MS)
 
-    def render(self) -> bytes:
+    def render(self):
+        """The window as a premultiplied BGRA QImage."""
         from PySide6.QtCore import QPoint
         from PySide6.QtGui import QImage, QRegion
         from PySide6.QtWidgets import QWidget
@@ -277,27 +293,37 @@ class _MpvSurface:
             self.window.render_frame(image)      # the web portal, with its dropdowns
         else:
             self.window.render(image, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
-        self.stride = image.bytesPerLine()
-        return bytes(image.constBits())
+        return image
 
     def publish(self):
         try:
-            data = self.render()
-            digest = hash(data)
-            if digest == self.last:
+            image = self.render()
+            # Most ticks nothing moved.  Comparing the two images in place is
+            # a memcmp; this used to copy the frame out and hash it.
+            if self.last is not None and image == self.last:
+                self.quiet_ticks += 1
+                if self.quiet_ticks == self.IDLE_AFTER_TICKS:
+                    self.timer.setInterval(self.IDLE_INTERVAL_MS)
                 return
+            self.wake()
             path = self.files[self.turn]
             with open(path, "wb") as f:
-                f.write(data)
+                f.write(image.constBits())
             self.turn ^= 1
             self.serial += 1
-            self.last = digest
+            self.last = image
             ipc.set_state(ipc.KEY_MENU_FRAME, {
                 "path": str(path), "width": self.width, "height": self.height,
-                "stride": self.stride, "serial": self.serial,
+                "stride": image.bytesPerLine(), "serial": self.serial,
             })
         except Exception as e:
             _l.warning("Could not publish a menu frame: %s", e)
+
+    def wake(self):
+        """Input arrived or the picture changed: back to the fast cadence."""
+        if self.quiet_ticks >= self.IDLE_AFTER_TICKS:
+            self.timer.setInterval(self.INTERVAL_MS)
+        self.quiet_ticks = 0
 
     def close(self):
         self.timer.stop()

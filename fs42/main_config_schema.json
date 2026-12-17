@@ -353,6 +353,18 @@
       ],
       "description": "Start-up intro: true, false, or a path to your own video."
     },
+    "hwdec": {
+      "type": [
+        "string",
+        "boolean"
+      ],
+      "default": "auto",
+      "description": "Video decoding: auto (on the graphics card where it is safe, falling back to software), no (software only), or any value mpv's --hwdec accepts, such as auto-safe."
+    },
+    "mpv_options": {
+      "type": "object",
+      "description": "Extra mpv options for this machine, by name, for example {\"profile\": \"fast\"}. Applied last, so they win over FieldStation42's own choices."
+    },
     "web_portal": {
       "type": "string",
       "enum": [

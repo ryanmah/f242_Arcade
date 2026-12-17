@@ -42,11 +42,6 @@ def in_steam_container(env=None) -> bool:
     return any(k.startswith("PRESSURE_VESSEL") for k in env) or "pressure-vessel" in env.get("LD_LIBRARY_PATH", "")
 
 
-def launched_by_steam(env=None) -> bool:
-    env = os.environ if env is None else env
-    return any(env.get(k) for k in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID", "SteamClientLaunch"))
-
-
 def _split(value: str, sep: str):
     return [p for p in (value or "").split(sep) if p]
 

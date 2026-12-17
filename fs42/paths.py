@@ -238,6 +238,39 @@ def cache(*parts) -> Path:
     return base.joinpath(*[str(p) for p in parts])
 
 
+FRAME_GLOB = "menu-frame-*.bgra"
+
+
+def frame_dir() -> Path:
+    """Where the menu's off-screen frames for mpv's overlay-add are written.
+
+    Memory, where the platform offers it: a frame is 4MB at 1280x800 (33MB
+    at 4K) and scrolling the web portal writes sixteen of them a second,
+    which has no business going through an SSD or an SD card.
+    """
+    if os.name != "nt":
+        shm = Path("/dev/shm")
+        if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+            target = shm / f"{APP_DIRNAME}-{os.getuid()}"
+            try:
+                target.mkdir(mode=0o700, exist_ok=True)
+                if target.stat().st_uid == os.getuid():
+                    return target
+            except OSError:
+                pass
+    return cache()
+
+
+def clear_frames():
+    """Remove frames a menu left behind (one that was killed never tidies up)."""
+    for folder in {frame_dir(), cache()}:
+        for path in folder.glob(FRAME_GLOB):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
 def reset_cached_roots():
     """Forget the memoized data root.  Only used by tests."""
     global _cached_data_root
@@ -284,10 +317,6 @@ def static_overlay(*parts) -> Path:
 
 def schema_path() -> Path:
     return resources("fs42", "station_config_schema.json")
-
-
-def plugin_dir(name) -> Path:
-    return data("plugins", name)
 
 
 # --------------------------------------------------------------------------
@@ -495,7 +524,6 @@ _DATA_DIRS = (
     "osd/examples",
     "logs",
     "static",
-    "plugins",
 )
 
 

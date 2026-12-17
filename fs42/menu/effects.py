@@ -1,9 +1,9 @@
 """The menu's copy of the CRT effect: scanlines and noise on a layer above
 the pages.  Same numbers as the player's shader (``fs42.video_effects``)."""
 
+import os
 import random
 
-import numpy as np
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QWidget
@@ -45,38 +45,36 @@ class EffectsOverlay(QWidget):
     def _line_tile(self):
         """One period of the line pattern, from the same profile as the shader."""
         if self._lines is None:
-            profile = np.array(video_effects.line_profile(self.values), dtype=np.float32)
+            opacity = self.values["scanline_opacity"]
+            profile = [int(max(0.0, min(1.0, d)) * opacity * 255) for d in video_effects.line_profile(self.values)]
             n = len(profile)
             pattern = self.values["scanline_pattern"]
             if pattern == "horizontal":
-                dark = np.repeat(profile[:, None], 8, axis=1)           # n rows x 8 cols
+                w, h = 8, n
+                alpha = bytes(profile[y] for y in range(h) for _ in range(w))
             elif pattern == "vertical":
-                dark = np.repeat(profile[None, :], 8, axis=0)           # 8 rows x n cols
+                w, h = n, 8
+                alpha = bytes(profile) * h
             else:
-                dark = np.maximum(profile[:, None], profile[None, :])   # n x n
-            alpha = (dark * self.values["scanline_opacity"] * 255).astype(np.uint8)
-            h, w = alpha.shape
-            zeros = np.zeros_like(alpha)
-            bgra = np.dstack([zeros, zeros, zeros, alpha]).copy()
-            image = QImage(bgra.data, w, h, w * 4, QImage.Format_ARGB32)
-            self._lines = QPixmap.fromImage(image.copy())
+                w = h = n
+                alpha = bytes(max(profile[y], profile[x]) for y in range(h) for x in range(w))
+            self._lines = _pixmap(bytes(len(alpha)), alpha, w, h)
         return self._lines
 
     def _noise_tile(self):
         if not self._noise:
             grain = max(1, self.values["noise_grain"])
             cells = NOISE_TILE // grain
-            alpha = self.values["noise_opacity"]
+            strength = self.values["noise_opacity"]
+            # Light and dark speckle, like the shader's (n - 0.5): white
+            # where the sample is above the middle, black below, with the
+            # alpha growing with the distance from the middle.  One random
+            # byte per cell, mapped through two 256-entry tables.
+            light_of = bytes(255 if v > 127 else 0 for v in range(256))
+            alpha_of = bytes(int(abs(v / 255.0 - 0.5) * 2 * strength * 255) for v in range(256))
             for _ in range(4):
-                # Light and dark speckle, like the shader's (n - 0.5): white
-                # where the sample is above the middle, black below, with
-                # the alpha growing with the distance from the middle.
-                v = np.random.random((cells, cells)).astype(np.float32)
-                light = (v > 0.5).astype(np.uint8) * 255
-                a = (np.abs(v - 0.5) * 2 * alpha * 255).astype(np.uint8)
-                bgra = np.dstack([light, light, light, a]).astype(np.uint8).copy()
-                image = QImage(bgra.data, cells, cells, cells * 4, QImage.Format_ARGB32)
-                pixmap = QPixmap.fromImage(image.copy())
+                samples = os.urandom(cells * cells)
+                pixmap = _pixmap(samples.translate(light_of), samples.translate(alpha_of), cells, cells)
                 if grain > 1:
                     pixmap = pixmap.scaled(NOISE_TILE, NOISE_TILE, Qt.IgnoreAspectRatio, Qt.FastTransformation)
                 self._noise.append(pixmap)
@@ -100,3 +98,24 @@ class EffectsOverlay(QWidget):
             tiles = self._noise_tile()
             painter.drawTiledPixmap(self.rect(), tiles[self._noise_index], QPoint(*self._offset))
         painter.end()
+
+
+def _pixmap(grey: bytes, alpha: bytes, width: int, height: int) -> QPixmap:
+    """A pixmap from one grey byte and one alpha byte per pixel.
+
+    Plain bytes and slice assignment: this used to be the only thing in the
+    whole app that needed numpy, at 40MB of download and a tenth of a second
+    every time the menu opened.
+    """
+    bgra = bytearray(width * height * 4)
+    bgra[0::4] = grey
+    bgra[1::4] = grey
+    bgra[2::4] = grey
+    bgra[3::4] = alpha
+    # QImage borrows the buffer rather than copying it, so ``pixels`` has to
+    # stay alive until the copy below has been taken.
+    pixels = bytes(bgra)
+    image = QImage(pixels, width, height, width * 4, QImage.Format_ARGB32)
+    pixmap = QPixmap.fromImage(image.copy())
+    del image
+    return pixmap

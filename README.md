@@ -64,7 +64,7 @@ wherever they already are.
 | A folder to unpack yourself | the `.zip` / `.tar.gz` folder build |
 | To see errors on Windows | `-debug.exe`, which keeps a console open |
 
-Everything is included — mpv, ffmpeg, Python, Qt. There is nothing else to
+Everything is included — mpv, ffprobe, Python, Qt. There is nothing else to
 install on either platform. The single-file build unpacks itself on every
 launch, which costs a few seconds of startup; the installed and folder builds
 start instantly.
@@ -286,6 +286,8 @@ application settings; this fork adds a few:
 | osd.json status `anchor` / `x_offset_px` | `"4:3"` / `30` | The channel banner is placed `x_offset_px` (1080p pixels) in from the edge of a centred 4:3 picture, so it sits in the same spot over 4:3 and 16:9 video; `"screen"` restores upstream's `x_margin` placement |
 | `captions` | `false` | Show subtitle / closed-caption tracks (embedded or side-car `.srt`); the menu's *Captions* row toggles it |
 | `fullscreen` | `true` | Fullscreen or windowed video; the menu's *View* row toggles it |
+| `hwdec` | `"auto"` | Decode video on the graphics card where that is safe (VA-API or NVDEC on Linux, D3D11 on Windows), falling back to software per file; `"no"` for software only, or any value mpv's `--hwdec` takes (`"auto-safe"` for zero-copy) |
+| `mpv_options` | `{}` | Extra mpv options for this machine, by name: `{"profile": "fast"}` on a weak GPU, `{"video-sync": "display-resample"}` for smoother motion. Applied last, so they win |
 | `prewarm_media` | `true` | Read the head and tail of what each channel plays next so the first tune to it is as quick as the second |
 | `schedule_agent` | `{"amount_to_add": "week", "trigger_add_at": "day"}` | Keep every schedule at least a day ahead, building in the background; `null` to turn off (upstream's default) |
 | `volume_step` | `5` | Percent per volume up/down press |

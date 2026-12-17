@@ -52,12 +52,18 @@ def warm_file(path, head=HEAD_BYTES, tail=TAIL_BYTES) -> bool:
 
 
 def upcoming_files(now=None, lookahead=2) -> list:
-    """Paths each channel plays now and next, per the schedules in memory."""
-    from fs42.liquid_manager import LiquidManager
+    """Paths each channel plays now and next, read from the schedule database.
+
+    One small query per channel (PlayPointQuery), the same way the player
+    finds what to play.  This used to go through LiquidManager, whose first
+    use loads every block of every schedule into memory and then never
+    notices a rebuilt schedule.
+    """
+    from fs42.play_point_query import PlayPointQuery
     from fs42.station_manager import StationManager
 
     now = now or datetime.datetime.now()
-    liquid = LiquidManager()
+    liquid = PlayPointQuery()
     found = []
     for station in StationManager().stations:
         if station.get("network_type") not in ("standard", "loop"):

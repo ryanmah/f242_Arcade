@@ -43,7 +43,7 @@ def test_upcoming_files_follow_the_play_point(monkeypatch):
                     {"network_name": "Broken", "network_type": "loop"},
                     {"network_name": "Guide", "network_type": "guide"}]
 
-    import fs42.liquid_manager, fs42.station_manager
-    monkeypatch.setattr(fs42.liquid_manager, "LiquidManager", FakeLiquid)
+    import fs42.play_point_query, fs42.station_manager
+    monkeypatch.setattr(fs42.play_point_query, "PlayPointQuery", FakeLiquid)
     monkeypatch.setattr(fs42.station_manager, "StationManager", FakeManager)
     assert prewarm.upcoming_files() == ["/x/1.mp4", "/x/2.mp4"]

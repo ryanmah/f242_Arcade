@@ -9,8 +9,6 @@ import json
 import os
 import glob
 import random
-import logging
-import time
 from python_mpv_jsonipc import MPV
 
 from fs42 import ipc
@@ -143,6 +141,9 @@ class PlayerOutcome:
 
 
 class StationPlayer:
+    # Called (on mpv's reader thread) when mpv dies without being asked to.
+    on_mpv_crash = None
+
     MPV_RUNTIME_COMMANDS = {
         "toggle_subtitles": ("cycle", "sub-visibility"),
         "cycle_subtitles": ("cycle", "sub"),
@@ -269,6 +270,14 @@ class StationPlayer:
                 mpv_kwargs.pop("autofit_larger", None)
                 mpv_kwargs["vo"] = "null"
                 mpv_kwargs["audio_display"] = "no"
+            # Hardware decoding and the user's own "mpv_options".
+            from fs42 import mpv_setup
+
+            if start_it:
+                mpv_setup.prepare_environment()
+            mpv_kwargs.update(mpv_setup.machine_options(StationManager().server_conf, headless=self.headless))
+            if start_it and not self.headless:
+                self._l.info("mpv decoding: hwdec=%s", mpv_kwargs.get("hwdec"))
             saved_volume = StationManager().server_conf.get("volume")
             if isinstance(saved_volume, (int, float)):
                 mpv_kwargs["volume"] = max(0, min(100, int(saved_volume)))
@@ -296,6 +305,10 @@ class StationPlayer:
                 mpv_kwargs["quit_callback"] = self._on_mpv_quit
 
             self.mpv = MPV(**mpv_kwargs)
+            if start_it:
+                # So whoever outlives this process can find its mpv.
+                ipc.set_state(ipc.KEY_PLAYER_PID, os.getpid())
+                ipc.set_state(ipc.KEY_VIDEO_PID, self._mpv_pid())
             if start_it and not self.headless:
                 self._bind_menu_keys()
                 self._load_portal_input()
@@ -441,12 +454,42 @@ class StationPlayer:
             return False
 
     def _on_mpv_quit(self):
-        """mpv window closed by the user - bring the whole app down with it."""
+        """mpv is gone.
+
+        Closed by the user (or by us): bring the whole app down with it.
+        Crashed - a GPU driver hiccup, a resume from sleep - is different:
+        this is an appliance, so the player bows out and the supervisor
+        starts a fresh one, picture and all, instead of the app vanishing.
+        """
+        if getattr(self, "_mpv_crash_handled", False):
+            return
+        code = None if getattr(self, "_mpv_closed", False) else self._mpv_exit_code()
+        crashed = code is not None and code not in (0, 4)
+        if crashed and callable(self.on_mpv_crash):
+            self._l.error("mpv died unexpectedly (exit code %s) - restarting the player", code)
+            self._mpv_crash_handled = True
+            try:
+                self.on_mpv_crash()
+                return
+            except Exception as e:
+                self._mpv_crash_handled = False
+                self._l.debug("crash handler failed: %s", e)
         self._l.info("mpv exited - requesting application shutdown")
         try:
             ipc.request_shutdown("mpv_quit")
         except Exception:
             pass
+
+    def _mpv_exit_code(self):
+        """mpv's exit status once it has stopped, or None if unknown."""
+        try:
+            process = self.mpv.mpv_process.process
+        except AttributeError:
+            return None
+        try:
+            return process.wait(timeout=2)
+        except Exception:
+            return process.poll()
 
     def attach_osd(self):
         """Create the on-screen display bound to this mpv instance."""
@@ -623,12 +666,6 @@ class StationPlayer:
 
     def _restart_gamepad(self):
         """Pick up a new button map (or a freshly enabled controller)."""
-        if self._prewarmer is not None:
-            try:
-                self._prewarmer.stop()
-            except Exception:
-                pass
-            self._prewarmer = None
         if self._gamepad is not None:
             try:
                 self._gamepad.stop()
@@ -695,6 +732,8 @@ class StationPlayer:
         ipc.set_state(ipc.KEY_MENU_FRAME, None)
         ipc.set_state(ipc.KEY_PORTAL_INPUT, False)
         self._set_portal_input(False)
+        # A menu that was killed leaves its last frames behind.
+        paths.clear_frames()
         self._focus_video_window()
         if self._menu_fullscreen_dropped:
             try:
@@ -1146,6 +1185,9 @@ class StationPlayer:
 
     def shutdown(self):
         self.current_playing_file_path = None
+        if getattr(self, "_prewarmer", None) is not None:
+            self._prewarmer.stop()
+            self._prewarmer = None
         # The picture goes first: everything below can take a few seconds
         # (overlay and guide processes wind down), and a fullscreen mpv
         # left up meanwhile - or for good, if this process is killed before

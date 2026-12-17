@@ -9,13 +9,10 @@ import errno
 import logging
 import os
 import subprocess
-import sys
 
 _l = logging.getLogger("PLATFORM")
 
 IS_WINDOWS = os.name == "nt"
-IS_LINUX = sys.platform.startswith("linux")
-IS_MACOS = sys.platform == "darwin"
 
 # subprocess flag that keeps a console window from flashing over fullscreen
 # video every time we shell out to ffprobe.
@@ -37,11 +34,6 @@ def run_hidden(cmd, **kwargs):
     kwargs.setdefault("text", True)
     kwargs.update(no_window_kwargs())
     return subprocess.run(cmd, **kwargs)
-
-
-def popen_hidden(cmd, **kwargs):
-    kwargs.update(no_window_kwargs())
-    return subprocess.Popen(cmd, **kwargs)
 
 
 def pid_alive(pid: int) -> bool:
@@ -82,6 +74,42 @@ def pid_alive(pid: int) -> bool:
         return False
     finally:
         kernel32.CloseHandle(handle)
+
+
+def kill_stray(pid, name_prefix: str) -> bool:
+    """Kill process ``pid`` if it is still running and is what we think it is.
+
+    For cleaning up after a component that died without closing its helper -
+    above all the player's mpv, which otherwise stays fullscreen and on top
+    with nothing left to control it.  The name check guards against a
+    recycled process id.  POSIX has process groups for this (see the
+    supervisor); Windows has nothing as simple, hence this.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid() or not pid_alive(pid):
+        return False
+    try:
+        import psutil
+
+        process = psutil.Process(pid)
+        wanted = name_prefix.lower()
+        # The bundled Linux mpv runs through a loader, so its process name
+        # is not "mpv"; the program path on its command line still is.
+        names = [process.name()] + [os.path.basename(part) for part in process.cmdline()[:6]]
+        if not any(name.lower().startswith(wanted) for name in names):
+            return False
+        process.kill()
+        try:
+            process.wait(timeout=3)
+        except psutil.Error:
+            pass
+        return True
+    except Exception as e:
+        _l.debug("Could not stop stray process %s: %s", pid, e)
+        return False
 
 
 def mpv_ipc_name(suffix=None) -> str:

@@ -71,7 +71,7 @@ def _check_binaries(report):
     from fs42 import paths
 
     manifest = paths.bundled_manifest()
-    for name, required in (("mpv", True), ("ffprobe", True), ("ffmpeg", False)):
+    for name in ("mpv", "ffprobe"):
         found = paths.bin_path(name)
         if found:
             detail = str(found)
@@ -79,14 +79,12 @@ def _check_binaries(report):
             if entry and found.parent == paths.bin_dir() and entry.get("version"):
                 detail += f"  (bundled {entry['version']})"
             report.add(OK, f"{name}", detail)
-        elif required:
+        else:
             report.add(
                 FAIL,
                 f"{name} not found",
                 f'Install it, or set "{name}_path" in {paths.confs("main_config.json")}',
             )
-        else:
-            report.add(WARN, f"{name} not found", "Only needed for break detection")
 
 
 def _check_stations(report):

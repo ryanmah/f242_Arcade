@@ -26,6 +26,7 @@ upstream files are one-line substitutions wherever possible.
 | `fs42/fs42_server/overlay_static.py` | Serves bundled and user-supplied web assets from one mount. |
 | `fs42/menu/` | The on-screen channel menu (Escape): a Qt window in its own process, driven by keyboard, the phone remote's D-pad, or a gamepad, all through the state bus. Drawn as a VCR on-screen display with the bundled VCR OSD Mono font (`fs42/menu/fonts/`). Includes the *Add input* controller-mapping page and *Open web portal* / *Close FieldStation42* entries. |
 | `fs42/menu/portal.py`, `fs42/menu/portal_input.lua` | *Open web portal* shows the web console inside the TV window (QtWebEngine). In Game Mode it is drawn into mpv like the menu, and the Lua script forwards mouse, touch and typing from mpv's window. |
+| `fs42/mpv_setup.py` | The mpv options that depend on the machine: hardware decoding (`"hwdec"`) and the `"mpv_options"` passthrough. |
 | `fs42/build_jobs.py` | Catalog/schedule jobs shared by the web console's build endpoints and the menu. |
 | `packaging/menu_e2e.py` | Drives the menu over HTTP against a live player and checks what the player did. |
 | `packaging/` | PyInstaller spec, runtime hook, binary fetcher, smoke tests. |
@@ -46,6 +47,9 @@ upstream files are one-line substitutions wherever possible.
 | `fs42/remote/` | A second FastAPI app duplicating the web remote already served at `/remote`. Nothing imported it. |
 | `fs42/diagchannel/` | Imported by nothing. |
 | `fs42/osd/render.py`, `fs42/osd/logo_display.py` | The GLFW/OpenGL renderer, replaced by mpv overlays. |
+| `fs42/osd/rating_display.py`, `fs42/osd/stream_artwork_display.py`, `fs42/osd/osd_layout.py`, `fs42/stream_agent.py` | Upstream's Qt OSD elements (content-rating bug, stream artwork) and the agent that feeds them. They hang off upstream's `osd/main.py`, which this fork replaces with the mpv backend, so nothing reached them. Port them to `fs42/osd/backends/mpv_osd.py` if those overlays are wanted. |
+| the `ffmpeg` binary, `moviepy`, `numpy` | Only `ffprobe` is used at run time; upstream dropped moviepy and black-frame detection, and the menu's CRT tiles no longer need numpy. Together about 220MB installed. |
+| `plugins/` in the data folder | Existed for the QtWebEngine add-on, which is bundled now. Folders there are no longer put on the import path. |
 | `install/systemd/fs42-cable-box.service.template`, `fs42-remote-controller.service.template` | Follow the Pi support. |
 
 Resolving a merge conflict in any of these trees means `git rm`.
@@ -152,3 +156,20 @@ These are upstream bugs found while porting, worth reporting back:
   `git replace --graft <that commit> <its parent> 7941843`.
 - **Config schema.** `main_config_schema.json` also documents the fork's keys
   (`mpv_path`, `gamepad`, `menu_render`, `intro_video`, ...).
+
+## Notes from the 1.1.1 review
+
+- **mpv dying is not the user quitting.** Exit code 0 (window closed) still
+  shuts the app down; anything else makes the player leave so the supervisor
+  starts a new one (`StationPlayer.on_mpv_crash`).
+- **Leftovers.** The player records its own and mpv's process ids on the
+  state bus. The supervisor stops a dead player's mpv (this is what POSIX
+  process groups already did; Windows had nothing), and at start-up asks
+  anything a killed supervisor left running to exit before it begins.
+- **Channel stepping** cannot loop forever when every station is hidden
+  (`field_player.next_visible_channel`).
+- **Schedules are read from the database** by the pre-warmer and the menu's
+  station summaries too; neither constructs `LiquidManager` (which loads
+  every block of every schedule) any more.
+- **Menu frames for mpv** (Game Mode) are written to `/dev/shm`, compared in
+  place, and checked less often while nothing changes.
